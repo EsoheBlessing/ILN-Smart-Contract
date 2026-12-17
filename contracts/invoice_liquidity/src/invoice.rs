@@ -289,6 +289,37 @@ pub struct SettlementQuote {
     pub remaining_after_payment: i128,
 }
 
+/// Issue #1361: a pure, read-only preview of what
+/// `InvoiceLiquidityContract::convert_invoice_token` would report for a
+/// proposed destination token, without performing the conversion (the
+/// invoice's `token` field is never written by this preview).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConversionPreview {
+    pub invoice_id: u64,
+    /// The invoice's current token (unchanged by this preview).
+    pub current_token: Address,
+    /// The destination token this preview was computed for.
+    pub proposed_token: Address,
+    /// Whether `convert_invoice_token(invoice_id, proposed_token)` would
+    /// currently succeed for this specific token (the invoice itself being
+    /// previewable at all — found, `Pending`, not stale-expired — is
+    /// checked first and surfaces as a typed `Err` from this same call,
+    /// mirroring `convert_invoice_token`'s own invoice-level errors
+    /// exactly; this field only ever reflects the *token*-level outcome:
+    /// not on the governance allowlist, or missing registered decimals).
+    pub eligible: bool,
+    /// `proposed_token`'s registered decimals, when known. `None` exactly
+    /// when `eligible` is `false`.
+    pub destination_decimals: Option<u32>,
+    /// The invoice's face value (`invoice.amount`), echoed back unchanged.
+    /// A token conversion only ever changes which token that face value is
+    /// denominated in — never the integer amount itself, regardless of the
+    /// destination token's decimals — so this is identical before and
+    /// after a real conversion.
+    pub face_value: i128,
+}
+
 /// Issue #775: operationally-relevant protocol state in a single read, for a
 /// public "is the protocol paused, and why" status view (contract-side) and
 /// the indexer's public `/protocol-status` endpoint (off-chain).

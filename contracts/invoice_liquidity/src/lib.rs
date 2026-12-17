@@ -2364,6 +2364,73 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     }
 
     // ------------------------------------------------------------
+    // preview_token_conversion (read-only view)
+    // ------------------------------------------------------------
+    /// Issue #1361: previews `convert_invoice_token(invoice_id, new_token)`
+    /// without performing it — no storage write, no event, no auth check.
+    ///
+    /// Invoice-level blockers (not found, paused, not `Pending`, or a
+    /// `Pending` invoice that is already past its due date) are surfaced as
+    /// the exact same typed `Err` the real call would return, since those
+    /// make the invoice itself unpreviewable, independent of which token is
+    /// proposed. `convert_invoice_token` mutates a stale `Pending` invoice
+    /// to `Expired` as a side effect of that same check; this preview only
+    /// reports the outcome and never writes it.
+    ///
+    /// Token-level outcomes (the proposed token missing from the governance
+    /// allowlist, or missing registered decimals) do not error — they are
+    /// reported via `eligible: false` / `destination_decimals: None` on the
+    /// returned preview, since inspecting an unsupported destination token
+    /// without an authenticated transaction is this preview's whole point.
+    ///
+    /// # Errors
+    /// * `ContractPaused`, `InvoiceNotFound`, `AlreadyFunded`, `AlreadyPaid`,
+    ///   `Unauthorized` (other terminal statuses), `InvoiceExpired` — mirror
+    ///   `convert_invoice_token`'s own invoice-level errors exactly.
+    ///
+    /// Access: Anyone
+    pub fn preview_token_conversion(
+        env: Env,
+        invoice_id: u64,
+        new_token: Address,
+    ) -> Result<invoice::ConversionPreview, ContractError> {
+        if is_paused(&env) {
+            return Err(ContractError::ContractPaused);
+        }
+
+        let invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+
+        if invoice.status != InvoiceStatus::Pending {
+            return match invoice.status {
+                InvoiceStatus::PartiallyFunded | InvoiceStatus::Funded => {
+                    Err(ContractError::AlreadyFunded)
+                }
+                InvoiceStatus::Paid => Err(ContractError::AlreadyPaid),
+                _ => Err(ContractError::Unauthorized),
+            };
+        }
+
+        if env.ledger().timestamp() >= u64::from(invoice.due_date) {
+            return Err(ContractError::InvoiceExpired);
+        }
+
+        let destination_decimals = if is_approved_token(&env, &new_token) {
+            token_safety::registered_token_decimals(&env, &new_token).ok()
+        } else {
+            None
+        };
+
+        Ok(invoice::ConversionPreview {
+            invoice_id,
+            current_token: invoice.token.clone(),
+            proposed_token: new_token,
+            eligible: destination_decimals.is_some(),
+            destination_decimals,
+            face_value: invoice.amount,
+        })
+    }
+
+    // ------------------------------------------------------------
     // submit_invoices_batch
     // ------------------------------------------------------------
     /// Access: Submitter only (every distinct `freelancer` in the batch must authorize)
@@ -5201,3 +5268,5 @@ mod tests_oracle_price_diagnostics;
 mod tests_settlement_quote;
 // Issue #1363: per-token outstanding-principal counter regression suite
 mod tests_outstanding_principal;
+// Issue #1361: invoice token-conversion preview regression suite
+mod tests_token_conversion_preview;
