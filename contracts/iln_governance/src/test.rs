@@ -4269,3 +4269,231 @@ fn test_migration_config_and_proposal_survive_ledger_advance() {
     assert_eq!(t.contract.get_gov_token_total_supply(), supply);
     assert_eq!(t.contract.get_min_quorum_bps(), quorum);
 }
+
+// ── Issue #1384: retryable governance reputation-update failures ──────────
+
+/// A configurable reputation-contract stand-in for the one real external
+/// dependency `UpdateReputationBonusParams` calls into: `update_config` can
+/// be toggled to reject (simulating the configured reputation contract
+/// rejecting the call) or accept, and records how many times — and with
+/// what arguments — it actually applied a config, so a test can prove a
+/// rejected attempt left it untouched and a later retry applied the
+/// requested change exactly once.
+mod mock_reputation_toggle {
+    use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, Env, Symbol};
+
+    #[contracterror]
+    #[derive(Copy, Clone, Debug, PartialEq)]
+    pub enum MockRepError {
+        Rejected = 1,
+    }
+
+    #[contracttype]
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct AppliedConfig {
+        pub high_rep_threshold: u32,
+        pub bonus_bps: u32,
+        pub min_discount_rate_bps: u32,
+    }
+
+    #[contract]
+    pub struct MockReputationToggle;
+
+    #[contractimpl]
+    impl MockReputationToggle {
+        pub fn set_should_fail(env: Env, should_fail: bool) {
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "should_fail"), &should_fail);
+        }
+
+        pub fn apply_count(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "apply_count"))
+                .unwrap_or(0)
+        }
+
+        pub fn last_applied(env: Env) -> Option<AppliedConfig> {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "last_applied"))
+        }
+
+        pub fn update_config(
+            env: Env,
+            _caller: Address,
+            high_rep_threshold: u32,
+            bonus_bps: u32,
+            min_discount_rate_bps: u32,
+        ) -> Result<(), MockRepError> {
+            let should_fail: bool = env
+                .storage()
+                .instance()
+                .get(&Symbol::new(&env, "should_fail"))
+                .unwrap_or(false);
+            if should_fail {
+                return Err(MockRepError::Rejected);
+            }
+            let count: u32 = env
+                .storage()
+                .instance()
+                .get(&Symbol::new(&env, "apply_count"))
+                .unwrap_or(0);
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "apply_count"), &(count + 1));
+            env.storage().instance().set(
+                &Symbol::new(&env, "last_applied"),
+                &AppliedConfig {
+                    high_rep_threshold,
+                    bonus_bps,
+                    min_discount_rate_bps,
+                },
+            );
+            Ok(())
+        }
+    }
+}
+use mock_reputation_toggle::{MockReputationToggle, MockReputationToggleClient};
+
+struct RepRetryGovTestEnv {
+    env: Env,
+    contract: GovContractClient<'static>,
+    rep_contract: MockReputationToggleClient<'static>,
+    voter: Address,
+    proposer: Address,
+}
+
+fn setup_with_toggleable_reputation() -> RepRetryGovTestEnv {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_addr = token_id.address();
+    let gov_token_admin = StellarAssetClient::new(&env, &token_addr);
+
+    let voter = Address::generate(&env);
+    let proposer = Address::generate(&env);
+    let admin = Address::generate(&env);
+    gov_token_admin.mint(&voter, &10_000);
+    gov_token_admin.mint(&proposer, &1_000);
+
+    let iln_contract = env.register_contract(None, MockIln);
+    let dist_contract = env.register_contract(None, MockIln);
+    let rep_contract_id = env.register_contract(None, MockReputationToggle);
+    let rep_contract = MockReputationToggleClient::new(&env, &rep_contract_id);
+
+    let contract_id = env.register_contract(None, GovContract);
+    let contract = GovContractClient::new(&env, &contract_id);
+    contract.initialize(
+        &iln_contract,
+        &dist_contract,
+        &rep_contract_id,
+        &token_addr,
+        &admin,
+        &11_000,
+    );
+
+    contract.checkpoint_balance(&voter);
+    let mut ledger = env.ledger().get();
+    ledger.sequence_number += MIN_VOTE_HOLD_LEDGERS + 1;
+    env.ledger().set(ledger);
+
+    RepRetryGovTestEnv {
+        env,
+        contract,
+        rep_contract,
+        voter,
+        proposer,
+    }
+}
+
+/// A rejected `UpdateReputationBonusParams` call must leave the proposal
+/// retryable (not `Executed`) and must not touch the dependency's
+/// configuration; a later successful retry applies the requested change
+/// exactly once.
+#[test]
+fn test_reputation_bonus_params_retries_after_dependency_rejection() {
+    let t = setup_with_toggleable_reputation();
+    let new_threshold = 85_u32;
+    let new_bonus_bps = 175_u32;
+    let new_min_discount_rate_bps = 60_u32;
+
+    let id = t.contract.create_proposal(
+        &t.proposer,
+        &ProposalAction::UpdateReputationBonusParams(
+            new_threshold,
+            new_bonus_bps,
+            new_min_discount_rate_bps,
+        ),
+        &dummy_hash(&t.env),
+        &200_i128,
+    );
+    t.contract.cast_vote(&t.voter, &id, &true);
+
+    let mut ledger = t.env.ledger().get();
+    ledger.timestamp += VOTING_PERIOD_SECS + 1;
+    t.env.ledger().set(ledger);
+
+    // Active -> Passed (quorum met, votes_for > votes_against).
+    let res_pass = t.env.as_contract(&t.contract.address, || {
+        GovContract::execute_proposal(t.env.clone(), id)
+    });
+    assert!(res_pass.is_ok());
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 1_000;
+    t.env.ledger().set(ledger);
+
+    // The configured reputation contract rejects the call.
+    t.rep_contract.set_should_fail(&true);
+    let res_rejected = t.env.as_contract(&t.contract.address, || {
+        GovContract::execute_proposal(t.env.clone(), id)
+    });
+    assert_eq!(res_rejected, Ok(()));
+
+    // Distinguished from a generic governance execution failure: the
+    // dependency's own state proves it was never applied, not just that the
+    // proposal happens to still read `Passed`.
+    assert_eq!(
+        t.contract.get_proposal(&id).status,
+        ProposalStatus::Passed,
+        "a rejected dependency call must leave the proposal retryable"
+    );
+    assert_eq!(t.rep_contract.apply_count(), 0);
+    assert_eq!(t.rep_contract.last_applied(), None);
+
+    // The dependency recovers; retrying the same passed proposal now applies
+    // the requested configuration exactly once.
+    t.rep_contract.set_should_fail(&false);
+    let res_retry = t.env.as_contract(&t.contract.address, || {
+        GovContract::execute_proposal(t.env.clone(), id)
+    });
+    assert_eq!(res_retry, Ok(()));
+
+    assert_eq!(
+        t.contract.get_proposal(&id).status,
+        ProposalStatus::Executed
+    );
+    assert_eq!(t.rep_contract.apply_count(), 1);
+    assert_eq!(
+        t.rep_contract.last_applied(),
+        Some(mock_reputation_toggle::AppliedConfig {
+            high_rep_threshold: new_threshold,
+            bonus_bps: new_bonus_bps,
+            min_discount_rate_bps: new_min_discount_rate_bps,
+        })
+    );
+
+    // A further call cannot re-apply it — already-executed proposals are
+    // rejected outright, so the dependency sees exactly one successful call
+    // across the whole retry sequence.
+    let res_again = t.env.as_contract(&t.contract.address, || {
+        GovContract::execute_proposal(t.env.clone(), id)
+    });
+    assert_eq!(res_again, Err(GovernanceError::ProposalAlreadyExecuted));
+    assert_eq!(t.rep_contract.apply_count(), 1);
+}
