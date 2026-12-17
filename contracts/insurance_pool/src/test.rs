@@ -1951,3 +1951,113 @@ fn circuit_gated_claim_rejection_leaves_counters_unchanged() {
     assert_eq!(s.client.get_backstop_balance(), backstop_before);
     assert!(!s.client.is_claimed(&2));
 }
+
+// ── Issue #1352: claim review gate × solvency circuit cross-gate tests ─
+//
+// `claim()` runs gate_solvency_circuit() before enforce_claim_review_gate()
+// (see docs/insurance-pool-claim-accounting.md step 3 vs step 4). These
+// tests verify that ordering holds even when a claim's review requirements
+// are already fully satisfied: an open circuit must still win, and payout
+// resumes only once the circuit itself is reset, not merely because the
+// review window has elapsed.
+
+#[test]
+fn open_solvency_circuit_blocks_a_claim_whose_review_requirements_are_already_satisfied() {
+    let s = setup();
+
+    // Trip the breaker with a first, tiny-reserve claim.
+    s.token_admin.mint(&s.lp, &100);
+    s.client.deposit_premium(&s.lp, &100);
+    s.client.set_min_reserve_ratio_bps(&5000);
+    let payout1 = s.client.claim(&1, &s.lp);
+    assert!(payout1 > 0);
+    assert!(s.client.is_solvency_circuit_open());
+
+    // A second, independent invoice has its review gate evaluated right at
+    // the circuit transition: one ledger second before the review window
+    // elapses (review alone would already reject here too), and then
+    // exactly at the instant it elapses (review alone would now permit
+    // payout) — the circuit blocks both.
+    s.client.set_review_window_seconds(&100);
+    let hash = soroban_sdk::BytesN::from_array(&s.env, &[0xEEu8; 32]);
+    s.client.submit_claim_evidence(&2, &hash);
+    let submitted_at = s.client.get_claim_evidence(&2).unwrap().submitted_at;
+
+    s.env.ledger().set_timestamp(submitted_at + 99); // one second before elapse
+    assert_eq!(
+        s.client.try_claim(&2, &s.lp),
+        Err(Ok(soroban_sdk::Error::from(
+            InsuranceError::SolvencyCircuitOpen
+        )))
+    );
+
+    let balance_before = s.client.get_pool_balance();
+    let backstop_before = s.client.get_backstop_balance();
+
+    s.env.ledger().set_timestamp(submitted_at + 100); // exactly at elapse
+    // The circuit gate runs first and dominates: rejected as
+    // SolvencyCircuitOpen, not ReviewWindowNotElapsed/EvidenceRequired, even
+    // though review on its own would already permit payout at this point.
+    assert_eq!(
+        s.client.try_claim(&2, &s.lp),
+        Err(Ok(soroban_sdk::Error::from(
+            InsuranceError::SolvencyCircuitOpen
+        )))
+    );
+    assert_eq!(s.client.get_pool_balance(), balance_before);
+    assert_eq!(s.client.get_backstop_balance(), backstop_before);
+    assert!(!s.client.is_claimed(&2));
+}
+
+#[test]
+fn review_satisfied_claim_resumes_only_after_solvency_circuit_is_reset_and_cannot_pay_twice() {
+    let s = setup();
+
+    // Trip the breaker with a first, tiny-reserve claim.
+    s.token_admin.mint(&s.lp, &100);
+    s.client.deposit_premium(&s.lp, &100);
+    s.client.set_min_reserve_ratio_bps(&5000);
+    s.client.claim(&1, &s.lp);
+    assert!(s.client.is_solvency_circuit_open());
+
+    // A second invoice's review gate is fully satisfied while the circuit
+    // is still open.
+    s.client.set_review_window_seconds(&100);
+    let hash = soroban_sdk::BytesN::from_array(&s.env, &[0xFFu8; 32]);
+    s.client.submit_claim_evidence(&2, &hash);
+    let submitted_at = s.client.get_claim_evidence(&2).unwrap().submitted_at;
+    s.env.ledger().set_timestamp(submitted_at + 100);
+
+    // Still blocked — satisfied review does not bypass the circuit.
+    assert_eq!(
+        s.client.try_claim(&2, &s.lp),
+        Err(Ok(soroban_sdk::Error::from(
+            InsuranceError::SolvencyCircuitOpen
+        )))
+    );
+    assert!(!s.client.is_claimed(&2));
+
+    // Rebuild the reserve and let governance reset the breaker — the
+    // configured recovery transition.
+    s.token_admin.mint(&s.lp, &(COVERAGE * 3));
+    s.client.deposit_premium(&s.lp, &(COVERAGE * 3));
+    s.client.reset_solvency_circuit();
+    assert!(!s.client.is_solvency_circuit_open());
+
+    // The already-elapsed review window is not re-checked or reset by the
+    // circuit reset — the previously-satisfied claim now pays immediately.
+    let payout = s.client.claim(&2, &s.lp);
+    assert!(payout > 0);
+    assert!(s.client.is_claimed(&2));
+
+    // A repeated attempt on the same invoice cannot pay a second time,
+    // circuit state notwithstanding.
+    let balance_before = s.client.get_pool_balance();
+    let backstop_before = s.client.get_backstop_balance();
+    assert_eq!(
+        s.client.try_claim(&2, &s.lp),
+        Err(Ok(soroban_sdk::Error::from(InsuranceError::AlreadyClaimed)))
+    );
+    assert_eq!(s.client.get_pool_balance(), balance_before);
+    assert_eq!(s.client.get_backstop_balance(), backstop_before);
+}
