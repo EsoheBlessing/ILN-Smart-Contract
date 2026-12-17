@@ -2180,6 +2180,10 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
 
         save_invoice(&env, &invoice);
 
+        // Issue #1360: lifecycle timestamp — recorded once, on this
+        // freshly allocated id.
+        invoice::record_invoice_submitted(&env, id, env.ledger().timestamp());
+
         // Update submitter index
         add_invoice_to_submitter(&env, &freelancer, id);
 
@@ -3791,6 +3795,9 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         invoice.status = InvoiceStatus::Paid;
 
         save_invoice(&env, &invoice);
+        // Issue #1360: lifecycle timestamp — `Paid` is terminal, so this
+        // runs at most once per invoice.
+        invoice::record_invoice_paid(&env, invoice_id, env.ledger().timestamp());
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         // Distribute proportionally to funders. Loop bound is 0..funders.len()
@@ -4028,6 +4035,9 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         // CEI: update state before external token transfers
         invoice.status = InvoiceStatus::Defaulted;
         save_invoice(&env, &invoice);
+        // Issue #1360: lifecycle timestamp — first default only; an upheld
+        // appeal re-entering `Defaulted` later must not overwrite this.
+        invoice::record_invoice_defaulted_if_absent(&env, invoice_id, env.ledger().timestamp());
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         let mut total_refunded: i128 = 0;
@@ -4260,6 +4270,8 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         }
 
         save_invoice(&env, &invoice);
+        // Issue #1360: lifecycle timestamp — the appeal concluded either way.
+        invoice::record_invoice_resolved(&env, invoice_id, now);
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         env.events().publish(
@@ -4340,6 +4352,10 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
 
         invoice.status = InvoiceStatus::Disputed;
         save_invoice(&env, &invoice);
+        // Issue #1360: lifecycle timestamp — always the latest dispute,
+        // since reaching this point again requires an earlier one to have
+        // already resolved.
+        invoice::record_invoice_disputed(&env, invoice_id, now_ts);
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         env.events().publish(
@@ -4467,6 +4483,8 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         }
 
         save_invoice(&env, &invoice);
+        // Issue #1360: lifecycle timestamp — the dispute concluded either way.
+        invoice::record_invoice_resolved(&env, invoice_id, env.ledger().timestamp());
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         env.events().publish(
@@ -4527,6 +4545,8 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         }
 
         save_invoice(&env, &invoice);
+        // Issue #1360: lifecycle timestamp — the dispute concluded (by timeout).
+        invoice::record_invoice_resolved(&env, invoice_id, env.ledger().timestamp());
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         let empty_hash = BytesN::from_array(&env, &[0u8; 32]);
@@ -4816,6 +4836,23 @@ pub fn set_token_volume_cap(
             return Err(ContractError::InvoiceNotFound);
         }
         try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)
+    }
+
+    // ----------------------------------------------------------------
+    // get_invoice_lifecycle_timestamps (read-only view)
+    // ----------------------------------------------------------------
+    /// Issue #1360: bounded lifecycle-transition timestamp record for
+    /// `invoice_id`. Deliberately never checks `invoice_exists` or traps —
+    /// an id with no recorded milestones (a legacy invoice submitted
+    /// before this feature existed, or any other id) simply reads back as
+    /// a record of all `None`s. Never mutates storage.
+    ///
+    /// Access: Anyone
+    pub fn get_invoice_lifecycle_timestamps(
+        env: Env,
+        invoice_id: u64,
+    ) -> invoice::InvoiceLifecycleTimestamps {
+        invoice::get_invoice_lifecycle_timestamps(&env, invoice_id)
     }
 
     /// Access: Anyone
@@ -5270,3 +5307,5 @@ mod tests_settlement_quote;
 mod tests_outstanding_principal;
 // Issue #1361: invoice token-conversion preview regression suite
 mod tests_token_conversion_preview;
+// Issue #1360: lifecycle transition timestamps regression suite
+mod tests_lifecycle_timestamps;

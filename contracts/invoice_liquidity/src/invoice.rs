@@ -320,6 +320,106 @@ pub struct ConversionPreview {
     pub face_value: i128,
 }
 
+/// Issue #1360: a bounded record of when an invoice's key lifecycle
+/// transitions committed, kept in its own storage entry rather than added
+/// to `InvoiceCore`/`InvoiceMetadata`/`Invoice` — those structs' existing
+/// serialization is unchanged, so there is no storage-version migration to
+/// run: an invoice submitted before this feature existed simply has no
+/// entry here at all, and `get_invoice_lifecycle_timestamps` already
+/// returns an all-`None` record (via `unwrap_or_default`) for any id with
+/// no entry, legacy or otherwise, rather than inferring a value from
+/// current ledger time or trapping.
+///
+/// Each field is written only when its named transition actually commits
+/// (never from a rejected call, since Soroban rolls back every storage
+/// write from a failed invocation). `defaulted_at` is set only the first
+/// time — an upheld appeal moves the status back to `Defaulted` without
+/// that being a *new* default. `resolved_at` is overwritten on every
+/// commit, since each resolution is a genuinely new, later event, not a
+/// repeat of the same one. `disputed_at` is also written as overwriting
+/// (not idempotent-preserve), though `dispute_invoice` can currently only
+/// ever succeed once per invoice, so this never actually matters today —
+/// see `record_invoice_disputed`. `resolved_at` is shared by
+/// `resolve_dispute`, `auto_resolve_dispute`, and `resolve_appeal` — all
+/// three conclude a contested state, which is the one "resolved" milestone
+/// the issue names.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct InvoiceLifecycleTimestamps {
+    pub submitted_at: Option<u64>,
+    pub paid_at: Option<u64>,
+    pub disputed_at: Option<u64>,
+    pub defaulted_at: Option<u64>,
+    pub resolved_at: Option<u64>,
+}
+
+/// Issue #1360: current lifecycle-timestamp record for `invoice_id`. Bounded
+/// (a single fixed-size record), never mutates storage, and never traps —
+/// an invoice with no recorded milestones (including any invoice submitted
+/// before this feature existed) reads back as a record of all `None`s.
+pub fn get_invoice_lifecycle_timestamps(env: &Env, invoice_id: u64) -> InvoiceLifecycleTimestamps {
+    env.storage()
+        .persistent()
+        .get(&StorageKey::InvoiceLifecycleTimestamps(invoice_id))
+        .unwrap_or_default()
+}
+
+fn save_invoice_lifecycle_timestamps(
+    env: &Env,
+    invoice_id: u64,
+    record: &InvoiceLifecycleTimestamps,
+) {
+    env.storage()
+        .persistent()
+        .set(&StorageKey::InvoiceLifecycleTimestamps(invoice_id), record);
+}
+
+/// Records `submitted_at`. Called exactly once, from `submit_invoice`, for
+/// a freshly allocated id that cannot already have a record.
+pub fn record_invoice_submitted(env: &Env, invoice_id: u64, at: u64) {
+    let mut record = get_invoice_lifecycle_timestamps(env, invoice_id);
+    record.submitted_at = Some(at);
+    save_invoice_lifecycle_timestamps(env, invoice_id, &record);
+}
+
+/// Records `paid_at`. `Paid` is terminal (a further `mark_paid` call always
+/// errors `AlreadyPaid`), so this only ever runs once per invoice.
+pub fn record_invoice_paid(env: &Env, invoice_id: u64, at: u64) {
+    let mut record = get_invoice_lifecycle_timestamps(env, invoice_id);
+    record.paid_at = Some(at);
+    save_invoice_lifecycle_timestamps(env, invoice_id, &record);
+}
+
+/// Records `defaulted_at` only if absent — an upheld appeal re-enters
+/// `Defaulted` without that being a new default event.
+pub fn record_invoice_defaulted_if_absent(env: &Env, invoice_id: u64, at: u64) {
+    let mut record = get_invoice_lifecycle_timestamps(env, invoice_id);
+    if record.defaulted_at.is_none() {
+        record.defaulted_at = Some(at);
+        save_invoice_lifecycle_timestamps(env, invoice_id, &record);
+    }
+}
+
+/// Records `disputed_at`, overwriting any prior value. In the current
+/// contract `dispute_invoice` can only ever succeed once per invoice (its
+/// own `get_dispute(...).is_some()` guard has no corresponding "clear"
+/// path), so this never actually overwrites today — but it is written this
+/// way, rather than idempotent-preserve, so a later dispute would still be
+/// recorded correctly if that guard ever changes.
+pub fn record_invoice_disputed(env: &Env, invoice_id: u64, at: u64) {
+    let mut record = get_invoice_lifecycle_timestamps(env, invoice_id);
+    record.disputed_at = Some(at);
+    save_invoice_lifecycle_timestamps(env, invoice_id, &record);
+}
+
+/// Records `resolved_at`, always overwriting with the latest, shared by
+/// `resolve_dispute`, `auto_resolve_dispute`, and `resolve_appeal`.
+pub fn record_invoice_resolved(env: &Env, invoice_id: u64, at: u64) {
+    let mut record = get_invoice_lifecycle_timestamps(env, invoice_id);
+    record.resolved_at = Some(at);
+    save_invoice_lifecycle_timestamps(env, invoice_id, &record);
+}
+
 /// Issue #775: operationally-relevant protocol state in a single read, for a
 /// public "is the protocol paused, and why" status view (contract-side) and
 /// the indexer's public `/protocol-status` endpoint (off-chain).

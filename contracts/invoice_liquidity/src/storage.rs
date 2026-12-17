@@ -82,6 +82,12 @@ pub enum DataKey {
     /// cumulative, never-decreasing counter; this one rises and falls with
     /// live exposure.
     OutstandingPrincipal(Address),
+    /// Issue #1360: bounded lifecycle-transition timestamp record, keyed by
+    /// invoice id. Absent entirely for any invoice with no recorded
+    /// milestone yet, including every invoice submitted before this
+    /// feature existed — `get_invoice_lifecycle_timestamps` treats absence
+    /// as an explicit all-`None` record rather than migrating anything.
+    InvoiceLifecycleTimestamps(u64),
     /// Referral counts keyed by fixed-size code
     ReferralCount(BytesN<32>),
     Dispute(u64),
