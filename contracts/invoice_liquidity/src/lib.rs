@@ -3761,6 +3761,73 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     }
 
     // ----------------------------------------------------------------
+    // quote_settlement (read-only view)
+    // ----------------------------------------------------------------
+    /// Issue #1358: previews what `mark_paid(invoice_id, amount)` would do,
+    /// using the exact same validation order, tiered-fee-rate lookup
+    /// (`effective_fee_rate`), and rounding as the real settlement path —
+    /// no arithmetic is duplicated. Purely a read: no storage write, no
+    /// token transfer, no reentrancy lock needed.
+    ///
+    /// # Errors
+    /// * `InvalidAmount` — `amount` is not positive.
+    /// * `InvoiceNotFound` — no such invoice.
+    /// * `NotFunded` / `AlreadyPaid` / `InvoiceDefaulted` / `InvoiceAppealed`
+    ///   / `InvoiceDisputed` / `InvoiceExpired` / `AlreadyCancelled` — the
+    ///   invoice's current status does not accept a payment, mirroring
+    ///   `mark_paid`'s own status match exactly.
+    /// * `OverpaymentRejected` — `amount` exceeds what is still owed.
+    ///
+    /// Access: Anyone
+    pub fn quote_settlement(
+        env: Env,
+        invoice_id: u64,
+        amount: i128,
+    ) -> Result<invoice::SettlementQuote, ContractError> {
+        if amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        let invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+
+        match invoice.status {
+            InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {
+                return Err(ContractError::NotFunded)
+            }
+            InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
+            InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
+            InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
+            InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
+            InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
+            InvoiceStatus::Funded => {}
+            InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
+        }
+
+        let remaining = invoice.amount.saturating_sub(invoice.amount_paid);
+        if amount > remaining {
+            return Err(ContractError::OverpaymentRejected);
+        }
+
+        let completes_invoice = amount == remaining;
+        let (protocol_fee, net_payout) = if completes_invoice {
+            let fee_rate = Self::effective_fee_rate(&env, invoice.amount);
+            let fee = invoice.amount.checked_mul(fee_rate as i128).unwrap_or(0) / 10_000;
+            (fee, invoice.amount.saturating_sub(fee))
+        } else {
+            (0, 0)
+        };
+
+        Ok(invoice::SettlementQuote {
+            invoice_id,
+            gross_payment: amount,
+            completes_invoice,
+            protocol_fee,
+            net_payout,
+            remaining_after_payment: remaining.saturating_sub(amount),
+        })
+    }
+
+    // ----------------------------------------------------------------
     // claim_yield
     // ----------------------------------------------------------------
     /// Access: LP only
@@ -5101,3 +5168,5 @@ mod tests_funding_allocation;
 mod tests_pending_refund_breakdown;
 // Issues #1365/#1366: verified-price provenance and per-source health
 mod tests_oracle_price_diagnostics;
+// Issue #1358: settlement fee / net-payout quote regression suite
+mod tests_settlement_quote;

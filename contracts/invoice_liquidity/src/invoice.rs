@@ -260,6 +260,35 @@ pub struct FundingAllocationSummary {
     pub truncated: bool,
 }
 
+/// Issue #1358: a pre-funding, read-only quote of what `mark_paid(invoice_id,
+/// amount)` would actually do, using the exact same fee-tier and rounding
+/// logic — see `InvoiceLiquidityContract::quote_settlement`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettlementQuote {
+    pub invoice_id: u64,
+    /// The proposed payment amount this quote was computed for (echoed back
+    /// for convenience).
+    pub gross_payment: i128,
+    /// Whether `gross_payment`, combined with what has already been paid,
+    /// would complete the invoice. `mark_paid` only runs its settlement
+    /// (fee + distribution) logic on the payment that completes an
+    /// invoice — a partial payment never triggers a fee, so `protocol_fee`
+    /// and `net_payout` are both `0` when this is `false`.
+    pub completes_invoice: bool,
+    /// The protocol fee that would be deducted, computed on the invoice's
+    /// full face amount via the same tiered-fee-rate lookup `mark_paid`
+    /// uses. `0` when `completes_invoice` is `false`.
+    pub protocol_fee: i128,
+    /// `invoice.amount - protocol_fee` — the total distributed to funders
+    /// when settlement completes. `0` when `completes_invoice` is `false`.
+    pub net_payout: i128,
+    /// What would still be owed on the invoice after this payment
+    /// (`remaining_before_payment - gross_payment`). `0` exactly when
+    /// `completes_invoice` is `true`.
+    pub remaining_after_payment: i128,
+}
+
 /// Issue #775: operationally-relevant protocol state in a single read, for a
 /// public "is the protocol paused, and why" status view (contract-side) and
 /// the indexer's public `/protocol-status` endpoint (off-chain).
