@@ -214,4 +214,7 @@ pub enum ContractError {
     /// Issue #1160: a protocol fee rate (flat, tier, or multisig proposal)
     /// exceeds `MAX_PROTOCOL_FEE_BPS`.
     InvalidFeeRate = 84,
+    /// Issue #1390: `set_fee_recipient` was called with the contract's own
+    /// address, which can never actually move funds out as a fee.
+    InvalidFeeRecipient = 85,
 }
