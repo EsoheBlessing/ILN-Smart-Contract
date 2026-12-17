@@ -1961,6 +1961,19 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     }
 
     // ------------------------------------------------------------
+    // get_outstanding_principal (read-only view)
+    // ------------------------------------------------------------
+    /// Issue #1363: current outstanding principal for `token` — funded
+    /// capital extended to invoices in that token that has not yet been
+    /// repaid or refunded. Returns `0` for a token that has never been
+    /// funded (explicit empty-token default; this never traps).
+    ///
+    /// Access: Anyone
+    pub fn get_outstanding_principal(env: Env, token: Address) -> i128 {
+        invoice::get_outstanding_principal(&env, &token)
+    }
+
+    // ------------------------------------------------------------
     // Pause state (read-only view)
     // ------------------------------------------------------------
     /// Whether the contract is currently paused. Complements
@@ -3148,6 +3161,10 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         // --- Update invoice state ---
         invoice.amount_funded = prospective_funded;
 
+        // Issue #1363: this tranche's capital is now outstanding exposure
+        // for `invoice.token`, whether or not it completes the funding.
+        invoice::adjust_outstanding_principal(&env, &invoice.token, fund_amount)?;
+
         if invoice.amount_funded == invoice.amount {
             // Fully funded — pay out to freelancer
             let discount_amount = invoice
@@ -3445,6 +3462,13 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
                 // CEI: update state before external token transfers
                 invoice.status = InvoiceStatus::Cancelled;
                 save_invoice(&env, &invoice);
+                // Issue #1363: the funded tranche is being refunded in full,
+                // so it stops being outstanding exposure for this token.
+                invoice::adjust_outstanding_principal(
+                    &env,
+                    &invoice.token,
+                    -invoice.amount_funded,
+                )?;
                 for i in 0..funders.len() {
                     let (funder_addr, fund_amt) = funders.get(i).unwrap();
                     let fund_discount = fund_amt
@@ -3614,6 +3638,11 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
             .amount_paid
             .checked_add(amount)
             .ok_or(ContractError::ArithmeticOverflow)?;
+
+        // Issue #1363: this payment (partial or completing) repays exactly
+        // `amount` of the funded capital that was outstanding for this
+        // token.
+        invoice::adjust_outstanding_principal(&env, &invoice.token, -amount)?;
 
         // Issue #1072: typed error for a frozen payer.
         token_safety::require_authorized(&env, &invoice.token, &invoice.payer)?;
@@ -5170,3 +5199,5 @@ mod tests_pending_refund_breakdown;
 mod tests_oracle_price_diagnostics;
 // Issue #1358: settlement fee / net-payout quote regression suite
 mod tests_settlement_quote;
+// Issue #1363: per-token outstanding-principal counter regression suite
+mod tests_outstanding_principal;

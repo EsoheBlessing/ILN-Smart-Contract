@@ -916,6 +916,47 @@ pub fn get_token_volume(env: &Env, token: &Address) -> i128 {
         .unwrap_or(0)
 }
 
+/// Issue #1363: current outstanding principal for `token` — the funded
+/// capital LPs have extended for invoices in that token that has not yet
+/// been repaid or refunded. `0` for any token that has never been funded;
+/// this is an explicit default, not a special case, since the underlying
+/// storage entry is simply absent until the first `fund_invoice` call for
+/// that token.
+///
+/// This reconciles with the live invoice set: `fund_invoice` increases it
+/// by exactly the tranche just funded, `mark_paid` decreases it by exactly
+/// the gross payment just applied, and cancelling a `PartiallyFunded`
+/// invoice decreases it by the refunded tranche. A `Disputed` / `Appealed`
+/// / `Defaulted` invoice's funded capital deliberately keeps counting here
+/// — it is still LP capital at risk until a settlement or refund actually
+/// resolves it, not merely until the dispute/default/appeal is raised.
+pub fn get_outstanding_principal(env: &Env, token: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&StorageKey::OutstandingPrincipal(token.clone()))
+        .unwrap_or(0)
+}
+
+/// Adjust the outstanding-principal counter for `token` by `delta` (positive
+/// when capital newly becomes outstanding, negative when it is repaid or
+/// refunded). Checked arithmetic: an overflow here would silently misstate
+/// protocol liabilities, so it must surface as an error instead of wrapping
+/// or saturating.
+pub fn adjust_outstanding_principal(
+    env: &Env,
+    token: &Address,
+    delta: i128,
+) -> Result<(), crate::errors::ContractError> {
+    let current = get_outstanding_principal(env, token);
+    let updated = current
+        .checked_add(delta)
+        .ok_or(crate::errors::ContractError::ArithmeticOverflow)?;
+    env.storage()
+        .persistent()
+        .set(&StorageKey::OutstandingPrincipal(token.clone()), &updated);
+    Ok(())
+}
+
 // ----------------------------------------------------------------
 // Funder list helpers
 // ----------------------------------------------------------------

@@ -76,6 +76,12 @@ pub enum DataKey {
     /// be raised over time as confidence in the deployment grows. `0` =
     /// uncapped (default).
     TokenVolumeCap(Address),
+    /// Issue #1363: current outstanding principal for a token — funded
+    /// capital extended to invoices in that token that has not yet been
+    /// repaid or refunded. Distinct from `TokenVolume`, which is a
+    /// cumulative, never-decreasing counter; this one rises and falls with
+    /// live exposure.
+    OutstandingPrincipal(Address),
     /// Referral counts keyed by fixed-size code
     ReferralCount(BytesN<32>),
     Dispute(u64),
