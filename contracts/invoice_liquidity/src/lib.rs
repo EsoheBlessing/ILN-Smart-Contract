@@ -5116,9 +5116,9 @@ mod tests_funding_allocation;
 mod tests_pending_refund_breakdown;
 // Issues #1365/#1366: verified-price provenance and per-source health
 mod tests_oracle_price_diagnostics;
-// Issue #1371: typed migration-status view
-mod tests_migration_status;
-// Issue #1372: repository-level storage migration manifest
-mod tests_storage_migration_manifest;
-// Issue #1367: differential test for direct vs TWAP-aware price selection
-mod tests_price_selection_differential;
+// Issue #1378: evidence commitment retention regression suite
+mod tests_evidence_commitment_retention;
+// Issue #1377: conversion token-native amount regression suite
+mod tests_conversion_token_native_amounts;
+// Issue #1376: terminal-transition event-to-state regression suite
+mod tests_terminal_event_state_matrix;
