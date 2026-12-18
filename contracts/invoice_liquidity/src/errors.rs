@@ -214,7 +214,12 @@ pub enum ContractError {
     /// Issue #1160: a protocol fee rate (flat, tier, or multisig proposal)
     /// exceeds `MAX_PROTOCOL_FEE_BPS`.
     InvalidFeeRate = 84,
-    /// Issue #1390: `set_fee_recipient` was called with the contract's own
-    /// address, which can never actually move funds out as a fee.
-    InvalidFeeRecipient = 85,
+    /// Issue #1355: `list_invoices_by_lp_cursor` was called with a cursor
+    /// whose `version` does not match `LP_INVOICE_CURSOR_VERSION`.
+    IncompatibleCursorVersion = 85,
+    /// Issue #1355: `list_invoices_by_lp_cursor`'s cursor refers to an
+    /// invoice id no longer present in the LP's current invoice list (e.g.
+    /// that position was transferred away) — there is no safe resume point,
+    /// so the caller must restart pagination with `cursor = None`.
+    StaleCursor = 86,
 }
