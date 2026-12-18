@@ -24,3 +24,8 @@ proptest = { workspace = true }
 # reputation_bonus contract (not a hand-rolled mock) to genuinely verify
 # its stored Config reflects a governance-executed change.
 reputation_bonus = { path = "../reputation_bonus" }
+# Issue #1386: the UpdateInsuranceCoverageCap / UpdateInsurancePremiumRate
+# E2E tests use the real insurance_pool contract (not a hand-rolled mock) to
+# genuinely verify its governance-only setters receive the call and update
+# the pool's stored policy.
+insurance_pool = { path = "../insurance_pool" }

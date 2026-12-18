@@ -8,6 +8,7 @@ extern crate std;
 use std::format;
 
 use super::*;
+use insurance_pool::{InsurancePool, InsurancePoolClient};
 use reputation_bonus::{
     config::Config as RepBonusConfig, ReputationBonusContract, ReputationBonusContractClient,
 };
@@ -29,13 +30,10 @@ impl MockIln {
     pub fn update_max_discount(_env: Env, _rate: u32) {}
     pub fn update_decay_params(_env: Env, _rate_bps: u32, _period_ledgers: u64) {}
     pub fn update_fee_tiers(_env: Env, _tiers: Vec<FeeTierConfig>) {}
-    pub fn update_reward_params(
-        _env: Env,
-        _half_token: i128,
-        _hundred_usdc_stroops: i128,
-        _lp_multiplier: i128,
-    ) {
-    }
+    // Issue #1387: the distribution contract exposes no `update_reward_params`
+    // selector; the combined reward-parameter action is decoded into the three
+    // per-recipient setters below. This mock intentionally omits the old
+    // selector so a regression that re-introduces it fails to compile / invoke.
     pub fn upgrade(_env: Env, _new_wasm_hash: BytesN<32>) {}
     pub fn set_lp_reward_rate(_env: Env, _rate: i128) {}
     pub fn set_freelancer_reward_rate(_env: Env, _rate: i128) {}
@@ -71,6 +69,206 @@ mod mock_iln_failing {
     }
 }
 use mock_iln_failing::MockIlnFailing;
+
+/// Issue #1386: a recording ILN-core mock. Its insurance setters exist only to
+/// count invocations, so a test can prove that a governance insurance update
+/// routes to the configured insurance pool and never to the ILN core.
+mod mock_iln_recorder {
+    use soroban_sdk::{contract, contractimpl, Env, Symbol};
+
+    #[contract]
+    pub struct MockIlnRecorder;
+
+    #[contractimpl]
+    impl MockIlnRecorder {
+        pub fn set_coverage_via_governance(env: Env, _cap: i128) {
+            let key = Symbol::new(&env, "cov");
+            let c: u32 = env.storage().instance().get(&key).unwrap_or(0);
+            env.storage().instance().set(&key, &(c + 1));
+        }
+
+        pub fn set_premium_rate_via_governance(env: Env, _rate: u32) {
+            let key = Symbol::new(&env, "prem");
+            let c: u32 = env.storage().instance().get(&key).unwrap_or(0);
+            env.storage().instance().set(&key, &(c + 1));
+        }
+
+        pub fn coverage_calls(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "cov"))
+                .unwrap_or(0)
+        }
+
+        pub fn premium_calls(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "prem"))
+                .unwrap_or(0)
+        }
+    }
+}
+
+/// Issue #1387: a recording distribution mock. Each per-recipient setter the
+/// combined reward-parameter action must decode into records both the exact
+/// value it received and how many times it was called, so a test can assert the
+/// precise selectors/values/configured address — and that the removed
+/// `update_reward_params` selector is never used.
+mod mock_distribution {
+    use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Env};
+
+    #[contracterror]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u32)]
+    pub enum DistRecError {
+        Rejected = 1,
+    }
+
+    #[contracttype]
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum DistKey {
+        LpRate,
+        FreelancerRate,
+        PayerRate,
+        LpCalls,
+        FreelancerCalls,
+        PayerCalls,
+        FailPayer,
+    }
+
+    fn bump(env: &Env, key: DistKey) {
+        let c: u32 = env.storage().instance().get(&key).unwrap_or(0);
+        env.storage().instance().set(&key, &(c + 1));
+    }
+
+    #[contract]
+    pub struct MockDistributionRecorder;
+
+    #[contractimpl]
+    impl MockDistributionRecorder {
+        pub fn set_lp_reward_rate(env: Env, rate: i128) -> Result<(), DistRecError> {
+            env.storage().instance().set(&DistKey::LpRate, &rate);
+            bump(&env, DistKey::LpCalls);
+            Ok(())
+        }
+
+        pub fn set_freelancer_reward_rate(env: Env, rate: i128) -> Result<(), DistRecError> {
+            env.storage().instance().set(&DistKey::FreelancerRate, &rate);
+            bump(&env, DistKey::FreelancerCalls);
+            Ok(())
+        }
+
+        pub fn set_payer_reward_rate(env: Env, rate: i128) -> Result<(), DistRecError> {
+            let fail: bool = env
+                .storage()
+                .instance()
+                .get(&DistKey::FailPayer)
+                .unwrap_or(false);
+            if fail {
+                return Err(DistRecError::Rejected);
+            }
+            env.storage().instance().set(&DistKey::PayerRate, &rate);
+            bump(&env, DistKey::PayerCalls);
+            Ok(())
+        }
+
+        /// Test hook: make `set_payer_reward_rate` reject so a test can prove
+        /// the combined update is all-or-nothing.
+        pub fn set_fail_payer(env: Env, fail: bool) {
+            env.storage().instance().set(&DistKey::FailPayer, &fail);
+        }
+
+        pub fn lp_rate(env: Env) -> i128 {
+            env.storage()
+                .instance()
+                .get(&DistKey::LpRate)
+                .unwrap_or(-1)
+        }
+
+        pub fn freelancer_rate(env: Env) -> i128 {
+            env.storage()
+                .instance()
+                .get(&DistKey::FreelancerRate)
+                .unwrap_or(-1)
+        }
+
+        pub fn payer_rate(env: Env) -> i128 {
+            env.storage()
+                .instance()
+                .get(&DistKey::PayerRate)
+                .unwrap_or(-1)
+        }
+
+        pub fn lp_calls(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&DistKey::LpCalls)
+                .unwrap_or(0)
+        }
+
+        pub fn freelancer_calls(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&DistKey::FreelancerCalls)
+                .unwrap_or(0)
+        }
+
+        pub fn payer_calls(env: Env) -> u32 {
+            env.storage()
+                .instance()
+                .get(&DistKey::PayerCalls)
+                .unwrap_or(0)
+        }
+    }
+}
+
+/// Issue #1386: an insurance pool that rejects every governance setter, so a
+/// test can prove a rejected update leaves the proposal retryable and never
+/// partially applied.
+mod rejecting_insurance_pool {
+    use soroban_sdk::{contract, contracterror, contractimpl, Address, Env};
+
+    #[contracterror]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[repr(u32)]
+    pub enum RejectError {
+        Nope = 1,
+    }
+
+    #[contract]
+    pub struct RejectingInsurancePool;
+
+    #[contractimpl]
+    impl RejectingInsurancePool {
+        pub fn interface_version(_env: Env) -> u32 {
+            1
+        }
+
+        pub fn is_enrolled(_env: Env, _lp: Address) -> bool {
+            false
+        }
+
+        pub fn enroll(_env: Env, _lp: Address) {}
+
+        pub fn deposit_premium(_env: Env, _lp: Address, _amount: i128) {}
+
+        pub fn claim(_env: Env, _invoice_id: u64, _lp: Address) -> i128 {
+            0
+        }
+
+        pub fn get_pool_balance(_env: Env) -> i128 {
+            0
+        }
+
+        pub fn set_coverage_via_governance(_env: Env, _cap: i128) -> Result<(), RejectError> {
+            Err(RejectError::Nope)
+        }
+
+        pub fn set_premium_rate_via_governance(_env: Env, _rate: u32) -> Result<(), RejectError> {
+            Err(RejectError::Nope)
+        }
+    }
+}
 
 // ── Test helpers ──────────────────────────────────────────────────────────────
 
@@ -166,6 +364,132 @@ fn setup() -> GovTestEnv {
         proposer,
         admin,
     }
+}
+
+/// Issue #1386: identical to [`setup`] except the ILN core is a recording mock
+/// ([`mock_iln_recorder::MockIlnRecorder`]) so a test can assert its insurance
+/// setters are never invoked.
+fn setup_with_recording_iln() -> GovTestEnv {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_addr = token_id.address();
+
+    let gov_token = TokenClient::new(&env, &token_addr);
+    let gov_token_admin = StellarAssetClient::new(&env, &token_addr);
+
+    let voter_a = Address::generate(&env);
+    let voter_b = Address::generate(&env);
+    let proposer = Address::generate(&env);
+    let admin = Address::generate(&env);
+
+    gov_token_admin.mint(&voter_a, &1_000);
+    gov_token_admin.mint(&voter_b, &2_000);
+    gov_token_admin.mint(&proposer, &1_000);
+
+    let iln_contract = env.register_contract(None, mock_iln_recorder::MockIlnRecorder);
+    let dist_contract = env.register_contract(None, MockIln);
+    let rep_contract_id = env.register_contract(None, MockIln);
+
+    let contract_id = env.register_contract(None, GovContract);
+    let contract = GovContractClient::new(&env, &contract_id);
+    contract.initialize(
+        &iln_contract,
+        &dist_contract,
+        &rep_contract_id,
+        &token_addr,
+        &admin,
+        &10_000,
+    );
+
+    let mut ledger = env.ledger().get();
+    ledger.timestamp = 1_700_000_000;
+    env.ledger().set(ledger);
+
+    contract.checkpoint_balance(&voter_a);
+    contract.checkpoint_balance(&voter_b);
+    contract.checkpoint_balance(&proposer);
+    let mut ledger = env.ledger().get();
+    ledger.sequence_number += MIN_VOTE_HOLD_LEDGERS + 1;
+    env.ledger().set(ledger);
+
+    GovTestEnv {
+        env,
+        contract,
+        gov_token,
+        gov_token_admin,
+        iln_contract,
+        rep_contract: ReputationBonusContractClient::new(&env, &rep_contract_id),
+        voter_a,
+        voter_b,
+        proposer,
+        admin,
+    }
+}
+
+/// Issue #1387: identical to [`setup`] except the configured distribution
+/// contract is the recording mock; returns its address alongside the env.
+fn setup_with_recording_distribution() -> (GovTestEnv, Address) {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let token_admin = Address::generate(&env);
+    let token_id = env.register_stellar_asset_contract_v2(token_admin.clone());
+    let token_addr = token_id.address();
+
+    let gov_token = TokenClient::new(&env, &token_addr);
+    let gov_token_admin = StellarAssetClient::new(&env, &token_addr);
+
+    let voter_a = Address::generate(&env);
+    let voter_b = Address::generate(&env);
+    let proposer = Address::generate(&env);
+    let admin = Address::generate(&env);
+
+    gov_token_admin.mint(&voter_a, &1_000);
+    gov_token_admin.mint(&voter_b, &2_000);
+    gov_token_admin.mint(&proposer, &1_000);
+
+    let iln_contract = env.register_contract(None, MockIln);
+    let dist_contract = env.register_contract(None, mock_distribution::MockDistributionRecorder);
+    let rep_contract_id = env.register_contract(None, MockIln);
+
+    let contract_id = env.register_contract(None, GovContract);
+    let contract = GovContractClient::new(&env, &contract_id);
+    contract.initialize(
+        &iln_contract,
+        &dist_contract,
+        &rep_contract_id,
+        &token_addr,
+        &admin,
+        &10_000,
+    );
+
+    let mut ledger = env.ledger().get();
+    ledger.timestamp = 1_700_000_000;
+    env.ledger().set(ledger);
+
+    contract.checkpoint_balance(&voter_a);
+    contract.checkpoint_balance(&voter_b);
+    contract.checkpoint_balance(&proposer);
+    let mut ledger = env.ledger().get();
+    ledger.sequence_number += MIN_VOTE_HOLD_LEDGERS + 1;
+    env.ledger().set(ledger);
+
+    let t = GovTestEnv {
+        env,
+        contract,
+        gov_token,
+        gov_token_admin,
+        iln_contract,
+        rep_contract: ReputationBonusContractClient::new(&env, &rep_contract_id),
+        voter_a,
+        voter_b,
+        proposer,
+        admin,
+    };
+    (t, dist_contract)
 }
 
 /// Issue #805: checkpoint `voter` and advance past MIN_VOTE_HOLD_LEDGERS so
@@ -4530,4 +4854,234 @@ fn test_migration_config_and_proposal_survive_ledger_advance() {
     assert_eq!(after.voting_end, before.voting_end);
     assert_eq!(t.contract.get_gov_token_total_supply(), supply);
     assert_eq!(t.contract.get_min_quorum_bps(), quorum);
+}
+
+// ── Issue #1386: governance insurance updates route to the configured pool ───
+//
+// Before #1386, `UpdateInsuranceCoverageCap` / `UpdateInsurancePremiumRate`
+// were dispatched to the ILN *core* address, which has no such setters — so a
+// passed proposal could never actually change the pool's policy. These tests
+// wire a real insurance pool (admin = the governance contract) through the new
+// `set_insurance_pool` entry point and assert the update lands on the pool.
+
+/// Deploy a real insurance pool whose admin is the governance contract, so
+/// `set_coverage_via_governance` / `set_premium_rate_via_governance` authorize
+/// the governance-originated call.
+fn deploy_gov_owned_pool(
+    t: &GovTestEnv,
+    coverage: i128,
+) -> (Address, InsurancePoolClient<'static>) {
+    let pool_id = t.env.register_contract(None, InsurancePool);
+    let pool = InsurancePoolClient::new(&t.env, &pool_id);
+    pool.initialize(&t.contract.address, &coverage, &t.gov_token.address);
+    (pool_id, pool)
+}
+
+/// Vote a freshly created proposal to `Passed` and advance past the voting
+/// window. Returns the proposal id. Does not dispatch yet.
+fn pass_proposal(t: &GovTestEnv, action: ProposalAction, value: i128) -> u64 {
+    let id = t
+        .contract
+        .create_proposal(&t.proposer, &action, &dummy_hash(&t.env), &value);
+    t.gov_token_admin.mint(&t.voter_a, &10_000);
+    t.contract.cast_vote(&t.voter_a, &id, &true);
+    t.env
+        .ledger()
+        .set_timestamp(t.env.ledger().timestamp() + VOTING_PERIOD_SECS + 1);
+    let _ = t.env.as_contract(&t.contract.address, || {
+        GovContract::execute_proposal(t.env.clone(), id)
+    });
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+    id
+}
+
+/// Advance the ledger well past any scheduled timelock, then execute.
+fn execute_past_timelock(t: &GovTestEnv, id: u64) -> Result<(), GovernanceError> {
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 1_000;
+    t.env.ledger().set(ledger);
+    t.env.as_contract(&t.contract.address, || {
+        GovContract::execute_proposal(t.env.clone(), id)
+    })
+}
+
+#[test]
+fn test_governance_insurance_coverage_cap_updates_configured_pool_e2e() {
+    let t = setup_with_recording_iln();
+    let initial_cap = 50_000_000_i128;
+    let new_cap = 90_000_000_i128;
+    let (pool_id, pool) = deploy_gov_owned_pool(&t, initial_cap);
+
+    // Route governance insurance updates to this pool, not the ILN core.
+    t.contract.set_insurance_pool(&pool_id);
+    assert_eq!(
+        t.contract.get_insurance_pool_contract(),
+        Some(pool_id.clone())
+    );
+
+    let id = pass_proposal(&t, ProposalAction::UpdateInsuranceCoverageCap(new_cap), new_cap);
+
+    // Nothing changes before the timelock expires.
+    assert_eq!(pool.get_coverage(), initial_cap);
+
+    let res = execute_past_timelock(&t, id);
+    assert_eq!(res, Ok(()));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+
+    // The configured pool's stored policy reflects the governance change...
+    assert_eq!(pool.get_coverage(), new_cap);
+
+    // ...and the ILN core was never asked to apply it.
+    let iln = mock_iln_recorder::MockIlnRecorderClient::new(&t.env, &t.iln_contract);
+    assert_eq!(iln.coverage_calls(), 0);
+    assert_eq!(iln.premium_calls(), 0);
+}
+
+#[test]
+fn test_governance_insurance_premium_rate_updates_configured_pool_e2e() {
+    let t = setup_with_recording_iln();
+    let (pool_id, pool) = deploy_gov_owned_pool(&t, 50_000_000_i128);
+    t.contract.set_insurance_pool(&pool_id);
+
+    // Default base premium rate is 500 bps.
+    assert_eq!(pool.get_base_premium_rate_bps(), 500);
+
+    let id = pass_proposal(&t, ProposalAction::UpdateInsurancePremiumRate(300), 300);
+    assert_eq!(pool.get_base_premium_rate_bps(), 500);
+
+    let res = execute_past_timelock(&t, id);
+    assert_eq!(res, Ok(()));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+    assert_eq!(pool.get_base_premium_rate_bps(), 300);
+
+    let iln = mock_iln_recorder::MockIlnRecorderClient::new(&t.env, &t.iln_contract);
+    assert_eq!(iln.coverage_calls(), 0);
+    assert_eq!(iln.premium_calls(), 0);
+}
+
+#[test]
+fn test_governance_insurance_update_without_configured_pool_fails_closed() {
+    let t = setup_with_recording_iln();
+    // No pool ever configured.
+
+    let id = pass_proposal(
+        &t,
+        ProposalAction::UpdateInsuranceCoverageCap(90_000_000),
+        90_000_000,
+    );
+
+    // Dispatching with no configured pool fails closed: the error propagates
+    // and the proposal stays retryable (never marked Executed).
+    let res = execute_past_timelock(&t, id);
+    assert_eq!(res, Err(GovernanceError::NotInitialized));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+
+    let iln = mock_iln_recorder::MockIlnRecorderClient::new(&t.env, &t.iln_contract);
+    assert_eq!(iln.coverage_calls(), 0);
+    assert_eq!(iln.premium_calls(), 0);
+}
+
+#[test]
+fn test_governance_insurance_update_rejected_by_pool_stays_passed() {
+    let t = setup_with_recording_iln();
+    let pool_id = t
+        .env
+        .register_contract(None, rejecting_insurance_pool::RejectingInsurancePool);
+    t.contract.set_insurance_pool(&pool_id);
+
+    let id = pass_proposal(&t, ProposalAction::UpdateInsurancePremiumRate(300), 300);
+
+    // A rejecting pool leaves the proposal `Passed` (retryable) and returns Ok,
+    // so the failure event is committed — never a partial/half-applied update.
+    let res = execute_past_timelock(&t, id);
+    assert_eq!(res, Ok(()));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
+
+    let iln = mock_iln_recorder::MockIlnRecorderClient::new(&t.env, &t.iln_contract);
+    assert_eq!(iln.coverage_calls(), 0);
+    assert_eq!(iln.premium_calls(), 0);
+}
+
+// ── Issue #1387: combined distribution reward-parameter action ──────────────
+//
+// The distribution contract exposes no `update_reward_params` selector, so the
+// combined `UpdateDistributionRewardParams` payload must be decoded into the
+// three existing per-recipient setters, applied atomically.
+
+#[test]
+fn test_governance_distribution_reward_params_routes_to_per_recipient_setters() {
+    let (t, dist_id) = setup_with_recording_distribution();
+    let dist = mock_distribution::MockDistributionRecorderClient::new(&t.env, &dist_id);
+
+    let lp = 12_345_678_i128;
+    let freelancer = 2_000_000_000_i128;
+    let payer = 9_876_543_i128;
+
+    let id = pass_proposal(
+        &t,
+        ProposalAction::UpdateDistributionRewardParams(lp, freelancer, payer),
+        lp,
+    );
+
+    // No distribution setter is touched until the timelock actually expires.
+    assert_eq!(dist.lp_calls(), 0);
+    assert_eq!(dist.freelancer_calls(), 0);
+    assert_eq!(dist.payer_calls(), 0);
+
+    let res = execute_past_timelock(&t, id);
+    assert_eq!(res, Ok(()));
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Executed);
+
+    // Each payload field was decoded into its matching per-recipient setter,
+    // on the configured distribution address, exactly once, with the exact
+    // proposed value.
+    assert_eq!(dist.lp_calls(), 1);
+    assert_eq!(dist.freelancer_calls(), 1);
+    assert_eq!(dist.payer_calls(), 1);
+    assert_eq!(dist.lp_rate(), lp);
+    assert_eq!(dist.freelancer_rate(), freelancer);
+    assert_eq!(dist.payer_rate(), payer);
+}
+
+#[test]
+fn test_governance_distribution_reward_params_all_or_nothing_on_rejection() {
+    let (t, dist_id) = setup_with_recording_distribution();
+    let dist = mock_distribution::MockDistributionRecorderClient::new(&t.env, &dist_id);
+
+    // The last of the three setters rejects, so the strict invoke traps and the
+    // whole execution rolls back: none of the three rates may be applied.
+    dist.set_fail_payer(&true);
+
+    let lp = 12_345_678_i128;
+    let freelancer = 2_000_000_000_i128;
+    let payer = 9_876_543_i128;
+
+    let id = pass_proposal(
+        &t,
+        ProposalAction::UpdateDistributionRewardParams(lp, freelancer, payer),
+        lp,
+    );
+
+    let mut ledger = t.env.ledger().get();
+    ledger.sequence_number += 1_000;
+    t.env.ledger().set(ledger);
+
+    // The strict cross-contract invoke traps when a callee rejects.
+    let trapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        t.env.as_contract(&t.contract.address, || {
+            GovContract::execute_proposal(t.env.clone(), id)
+        })
+    }));
+    assert!(
+        trapped.is_err(),
+        "a rejecting setter must trap the strict distribution execution"
+    );
+
+    // All-or-nothing: no partial rate change survived the rolled-back call.
+    assert_eq!(dist.lp_rate(), -1);
+    assert_eq!(dist.freelancer_rate(), -1);
+    assert_eq!(dist.payer_rate(), -1);
+
+    // And the proposal stays Passed (retryable), never Executed.
+    assert_eq!(t.contract.get_proposal(&id).status, ProposalStatus::Passed);
 }
