@@ -5073,6 +5073,10 @@ mod tests_failed_payout_rollback;
 mod tests_fee_tiers_rounding;
 // Issue #invoice-count: get_invoice_count underflow safety
 mod tests_invoice_count;
+// Issue #1369: invoice-id allocation property test at the u64 boundary
+mod tests_invoice_id_boundary;
+// Issue #1370: durable aggregate counters vs invoice-record archival
+mod tests_durable_counters;
 // Issue #batch-reputation: batch_submit increments invoices_submitted
 mod tests_batch_submit_reputation;
 // Audit: submit_invoices_batch partial-failure / atomicity

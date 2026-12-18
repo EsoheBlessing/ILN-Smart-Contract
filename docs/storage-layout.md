@@ -546,6 +546,46 @@ is needed — there is nothing to migrate in existing `QueueResolution` data,
 since none could have been incorrectly written by the old code for an
 *already-terminal* invoice in a way this fix needs to undo.
 
+### Invoice record retention reference (Issue #1373)
+
+A field-by-field retention view for the entry points that read invoice data.
+Every row cites the helper that writes the key; the "Retention policy" column
+states only what the code actually does — where a key carries **no** explicit
+`extend_ttl`, that is called out rather than assumed, and its retention is the
+Soroban network default (i.e. **unknown/undefined** here, not a protocol
+guarantee).
+
+**Storage classes used.** `invoice_liquidity` stores invoice data in **instance**
+storage (contract-lifetime, e.g. `NextInvoiceId`) and **persistent** storage
+(TTL-managed, archivable). No invoice record is written to **temporary**
+storage — the source contains no `temporary()` access — so temporary storage
+(which the host erases on expiry with no contract-visible restore) is not a
+retention class for these records.
+
+| Invoice record category (key) | Storage class | TTL set / refreshed by | Retention policy (from code) | Unavailable after expiry | Independent state that survives |
+| ----------------------------- | ------------- | ---------------------- | ---------------------------- | ------------------------ | ------------------------------- |
+| Invoice snapshot — `Invoice(id)` (legacy monolithic) and `InvoiceCore(id)` + `InvoiceMetadata(id)` (split) | Persistent | `invoice::save_invoice` (`invoice.rs:556`, used by the entry points) and `storage::save_invoice` (`storage.rs:564`, writes both split halves) | `extend_ttl(1_000_000, 2_000_000)` on every write — topped up to 2M ledgers whenever below 1M | `get_invoice` / `try_load_invoice` return `InvoiceNotFound`; paginated `list_invoices_by_*` skip the id | Counters `TotalInvoices`/`TotalFunded`/`TotalPaid`; indexes `SubmitterInvoices`/`LpInvoices`; `InvoiceFunders(id)`; `FundQueue`/`QueueResolution`; NFT keys |
+| Funder list — `InvoiceFunders(id)` | Persistent | `invoice::save_invoice_funders` (`invoice.rs:904`) | Network default persistent TTL — **no explicit extension** (known gap, `storage-ttl-audit.md` F1) | `get_invoice_funders` returns an **empty list** (indistinguishable from "no funders") | The invoice record; counters and indexes |
+| Fund-queue state — `FundQueue(id)`, `FundQueueOpenedAt(id)`, `QueueResolution(id)` | Persistent | `invoice::save_fund_queue`, `invoice::try_set_fund_queue_opened_at`, `invoice::save_queue_resolution` | `extend_ttl(FUND_QUEUE_TTL_THRESHOLD, FUND_QUEUE_TTL_EXTEND_TO)` = (1,000,000 / 2,000,000) on every write | `resolve_fund_queue` fails closed with `QueueStateArchived` (75); `get_fund_queue_ttl_margins` reports `None` | The invoice record; counters |
+| Submitter index — `SubmitterInvoices(Address)` | Persistent | `invoice::add_invoice_to_submitter` (`invoice.rs:477`) | `extend_ttl(1_000_000, 2_000_000)` on write | `get_submitter_invoices` returns empty; `list_invoices_by_submitter` returns an empty page | The invoice records themselves; counters |
+| LP index — `LpInvoices(Address)` | Persistent | `invoice::add_invoice_to_lp` (`invoice.rs:515`) | `extend_ttl(1_000_000, 2_000_000)` on write | `get_lp_invoices` returns empty; `list_invoices_by_lp` returns an empty page | The invoice records themselves; counters |
+| NFT metadata / owner — `InvoiceNft(id)`, `InvoiceNftOwner(id)` | Persistent | `nft::mint_invoice_nft` / `nft::transfer_invoice_nft` (`nft.rs`, plain `persistent().set`) | Network default persistent TTL — **no explicit extension** | `query_nft_metadata` / `query_nft_owner` return `None`; `invoice_nft_exists` is false | The invoice record; counters and indexes |
+| Aggregate counters — `TotalInvoices`, `TotalFunded`, `TotalPaid` | Persistent | `invoice::increment_total_invoices` / `increment_total_funded` / `increment_total_paid` (`invoice.rs:1317`–`1348`) | Network default persistent TTL — **no explicit extension** | Counter reads return their stored value or 0 if the key itself has lapsed | These are the lifetime totals; they are written independently of any per-invoice record (see `tests_durable_counters.rs`, Issue #1370) |
+| ID counter — `NextInvoiceId` | Instance | `invoice::write_next_invoice_id` (`invoice.rs:610`) | Contract-lifetime (instance storage is not subject to persistent archival; removed only if the instance is deleted) | Only on contract-instance deletion | n/a |
+
+**Protocol guarantee vs current configuration.** The `extend_ttl(threshold,
+extend_to)` figures are the configured Soroban TTL policy in the code, not an
+immutable protocol guarantee. Rows marked "network default persistent TTL — no
+explicit extension" carry **no** explicit policy; treat their retention as
+unknown rather than assuming the invoice record's 1M/2M budget applies to them.
+
+**Operational recovery path.** A read that surfaces missing data —
+`InvoiceNotFound`, an empty index/funder/NFT list, or `QueueStateArchived` — means
+the entry was archived (lapsed) or never written. Recovery is the standard
+Soroban footprint-restore operation (re-upload the entry and its TTL); it needs
+no contract call. Where a lifetime total is needed but the per-invoice record is
+gone, the independent aggregate counters above remain the source of truth.
+
 ---
 
 ## 3. `insurance_pool` — `DataKey` (`contracts/insurance_pool/src/lib.rs`)
