@@ -713,6 +713,130 @@ pub fn remove_invoice_from_lp(env: &Env, lp: &Address, invoice_id: u64) {
     }
 }
 
+/// Issue #1355: cursor for `list_invoices_by_lp_cursor`. Opaque to callers
+/// beyond its two fields — `version` lets a future incompatible encoding be
+/// rejected outright instead of silently misinterpreted, and
+/// `last_invoice_id` is the continuation boundary: resume strictly after
+/// this invoice id in the LP's *current* invoice list.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct LpInvoiceCursor {
+    pub version: u32,
+    pub last_invoice_id: u64,
+}
+
+/// One page from `list_invoices_by_lp_cursor`.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct LpInvoicePage {
+    pub invoices: soroban_sdk::Vec<Invoice>,
+    /// `None` once the current list has been fully walked.
+    pub next_cursor: Option<LpInvoiceCursor>,
+}
+
+/// Current encoding version for [`LpInvoiceCursor`]. Bump together with any
+/// change to what `last_invoice_id` means.
+pub const LP_INVOICE_CURSOR_VERSION: u32 = 1;
+
+/// Upper bound on `page_size` for `list_invoices_by_lp_cursor`, matching the
+/// existing offset-paginated `list_invoices_by_lp`'s cap.
+pub const MAX_LP_INVOICE_CURSOR_PAGE_SIZE: u32 = 50;
+
+/// Cursor-paginated alternative to `list_invoices_by_lp` (Issue #1355).
+///
+/// `get_lp_invoices` is a plain, *live* index: `add_invoice_to_lp` always
+/// appends, and `remove_invoice_from_lp` rebuilds the list by filtering,
+/// which preserves the relative order of every surviving entry. This
+/// function exploits exactly that: instead of an offset into a list that
+/// can shrink out from under a caller mid-pagination (the bug this issue
+/// is about), it locates the cursor's `last_invoice_id` by value in the
+/// *current* list and resumes immediately after it. A transfer or
+/// cancellation that removes some *other* entry simply shifts indices —
+/// the id-based lookup is unaffected and no entry is skipped or repeated.
+///
+/// Only the cursor's own entry disappearing (that exact invoice was
+/// transferred off this LP, or defies lookup for any other reason) cannot
+/// be resolved safely — the relative position of the entries it used to
+/// sit between is no longer recoverable — so that case is rejected with
+/// [`ContractError::StaleCursor`] rather than guessed at. The caller's only
+/// safe recovery is to restart pagination with `cursor = None`.
+///
+/// `next_cursor` on the returned page is `None` once the current list has
+/// been fully walked. `page_size` of `0` returns an empty page and echoes
+/// the same cursor back unchanged (no progress, no error).
+pub fn list_invoices_by_lp_cursor(
+    env: &Env,
+    lp: &Address,
+    cursor: Option<LpInvoiceCursor>,
+    page_size: u32,
+) -> Result<LpInvoicePage, crate::errors::ContractError> {
+    use crate::errors::ContractError;
+
+    if page_size == 0 {
+        return Ok(LpInvoicePage {
+            invoices: soroban_sdk::Vec::new(env),
+            next_cursor: cursor,
+        });
+    }
+    let page_size = page_size.min(MAX_LP_INVOICE_CURSOR_PAGE_SIZE);
+
+    let invoice_ids = get_lp_invoices(env, lp);
+    let total = invoice_ids.len();
+
+    let start_index: u32 = match &cursor {
+        None => 0,
+        Some(c) => {
+            if c.version != LP_INVOICE_CURSOR_VERSION {
+                return Err(ContractError::IncompatibleCursorVersion);
+            }
+            let mut found: Option<u32> = None;
+            for i in 0..total {
+                if invoice_ids.get(i) == Some(c.last_invoice_id) {
+                    found = Some(i + 1);
+                    break;
+                }
+            }
+            found.ok_or(ContractError::StaleCursor)?
+        }
+    };
+
+    if start_index >= total {
+        return Ok(LpInvoicePage {
+            invoices: soroban_sdk::Vec::new(env),
+            next_cursor: None,
+        });
+    }
+
+    let end_index = start_index.saturating_add(page_size).min(total);
+    let mut result = soroban_sdk::Vec::new(env);
+    for i in start_index..end_index {
+        if let Some(id) = invoice_ids.get(i) {
+            // Mirrors list_invoices_by_lp (Issue #1167): a dangling index
+            // entry is skipped rather than trapping the whole read-only
+            // query. The cursor boundary below is taken from the raw id at
+            // `end_index - 1` regardless, so a dangling entry never breaks
+            // continuation (see the doc comment above).
+            if let Some(invoice) = try_load_invoice(env, id) {
+                result.push_back(invoice);
+            }
+        }
+    }
+
+    let next_cursor = if end_index >= total {
+        None
+    } else {
+        invoice_ids.get(end_index - 1).map(|last_invoice_id| LpInvoiceCursor {
+            version: LP_INVOICE_CURSOR_VERSION,
+            last_invoice_id,
+        })
+    };
+
+    Ok(LpInvoicePage {
+        invoices: result,
+        next_cursor,
+    })
+}
+
 pub fn save_invoice(env: &Env, invoice: &Invoice) {
     let key = StorageKey::Invoice(invoice.id);
     env.storage().persistent().set(&key, invoice);

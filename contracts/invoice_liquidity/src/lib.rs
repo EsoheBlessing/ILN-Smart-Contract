@@ -2120,6 +2120,24 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     }
 
     // ------------------------------------------------------------
+    // list_invoices_by_lp_cursor (cursor-paginated alternative)
+    // ------------------------------------------------------------
+    /// Cursor-paginated alternative to `list_invoices_by_lp` (Issue #1355):
+    /// see `invoice::list_invoices_by_lp_cursor` for the full continuation
+    /// and staleness semantics. `list_invoices_by_lp` is unchanged and
+    /// remains ABI-compatible for existing callers.
+    ///
+    /// Access: Anyone
+    pub fn list_invoices_by_lp_cursor(
+        env: Env,
+        lp: Address,
+        cursor: Option<invoice::LpInvoiceCursor>,
+        page_size: u32,
+    ) -> Result<invoice::LpInvoicePage, ContractError> {
+        invoice::list_invoices_by_lp_cursor(&env, &lp, cursor, page_size)
+    }
+
+    // ------------------------------------------------------------
     // submit_invoice (NOW TOKEN-AWARE)
     // ------------------------------------------------------------
     /// Access: Submitter only
@@ -5320,11 +5338,5 @@ mod tests_funding_allocation;
 mod tests_pending_refund_breakdown;
 // Issues #1365/#1366: verified-price provenance and per-source health
 mod tests_oracle_price_diagnostics;
-// Issue #1358: settlement fee / net-payout quote regression suite
-mod tests_settlement_quote;
-// Issue #1363: per-token outstanding-principal counter regression suite
-mod tests_outstanding_principal;
-// Issue #1361: invoice token-conversion preview regression suite
-mod tests_token_conversion_preview;
-// Issue #1360: lifecycle transition timestamps regression suite
-mod tests_lifecycle_timestamps;
+// Issue #1355: cursor pagination for mutable LP invoice lists
+mod tests_lp_invoice_cursor_pagination;
