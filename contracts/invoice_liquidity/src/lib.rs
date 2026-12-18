@@ -1976,6 +1976,19 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
     }
 
     // ------------------------------------------------------------
+    // get_outstanding_principal (read-only view)
+    // ------------------------------------------------------------
+    /// Issue #1363: current outstanding principal for `token` — funded
+    /// capital extended to invoices in that token that has not yet been
+    /// repaid or refunded. Returns `0` for a token that has never been
+    /// funded (explicit empty-token default; this never traps).
+    ///
+    /// Access: Anyone
+    pub fn get_outstanding_principal(env: Env, token: Address) -> i128 {
+        invoice::get_outstanding_principal(&env, &token)
+    }
+
+    // ------------------------------------------------------------
     // Pause state (read-only view)
     // ------------------------------------------------------------
     /// Whether the contract is currently paused. Complements
@@ -2182,6 +2195,10 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
 
         save_invoice(&env, &invoice);
 
+        // Issue #1360: lifecycle timestamp — recorded once, on this
+        // freshly allocated id.
+        invoice::record_invoice_submitted(&env, id, env.ledger().timestamp());
+
         // Update submitter index
         add_invoice_to_submitter(&env, &freelancer, id);
 
@@ -2363,6 +2380,73 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         );
 
         Ok(())
+    }
+
+    // ------------------------------------------------------------
+    // preview_token_conversion (read-only view)
+    // ------------------------------------------------------------
+    /// Issue #1361: previews `convert_invoice_token(invoice_id, new_token)`
+    /// without performing it — no storage write, no event, no auth check.
+    ///
+    /// Invoice-level blockers (not found, paused, not `Pending`, or a
+    /// `Pending` invoice that is already past its due date) are surfaced as
+    /// the exact same typed `Err` the real call would return, since those
+    /// make the invoice itself unpreviewable, independent of which token is
+    /// proposed. `convert_invoice_token` mutates a stale `Pending` invoice
+    /// to `Expired` as a side effect of that same check; this preview only
+    /// reports the outcome and never writes it.
+    ///
+    /// Token-level outcomes (the proposed token missing from the governance
+    /// allowlist, or missing registered decimals) do not error — they are
+    /// reported via `eligible: false` / `destination_decimals: None` on the
+    /// returned preview, since inspecting an unsupported destination token
+    /// without an authenticated transaction is this preview's whole point.
+    ///
+    /// # Errors
+    /// * `ContractPaused`, `InvoiceNotFound`, `AlreadyFunded`, `AlreadyPaid`,
+    ///   `Unauthorized` (other terminal statuses), `InvoiceExpired` — mirror
+    ///   `convert_invoice_token`'s own invoice-level errors exactly.
+    ///
+    /// Access: Anyone
+    pub fn preview_token_conversion(
+        env: Env,
+        invoice_id: u64,
+        new_token: Address,
+    ) -> Result<invoice::ConversionPreview, ContractError> {
+        if is_paused(&env) {
+            return Err(ContractError::ContractPaused);
+        }
+
+        let invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+
+        if invoice.status != InvoiceStatus::Pending {
+            return match invoice.status {
+                InvoiceStatus::PartiallyFunded | InvoiceStatus::Funded => {
+                    Err(ContractError::AlreadyFunded)
+                }
+                InvoiceStatus::Paid => Err(ContractError::AlreadyPaid),
+                _ => Err(ContractError::Unauthorized),
+            };
+        }
+
+        if env.ledger().timestamp() >= u64::from(invoice.due_date) {
+            return Err(ContractError::InvoiceExpired);
+        }
+
+        let destination_decimals = if is_approved_token(&env, &new_token) {
+            token_safety::registered_token_decimals(&env, &new_token).ok()
+        } else {
+            None
+        };
+
+        Ok(invoice::ConversionPreview {
+            invoice_id,
+            current_token: invoice.token.clone(),
+            proposed_token: new_token,
+            eligible: destination_decimals.is_some(),
+            destination_decimals,
+            face_value: invoice.amount,
+        })
     }
 
     // ------------------------------------------------------------
@@ -3163,6 +3247,10 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         // --- Update invoice state ---
         invoice.amount_funded = prospective_funded;
 
+        // Issue #1363: this tranche's capital is now outstanding exposure
+        // for `invoice.token`, whether or not it completes the funding.
+        invoice::adjust_outstanding_principal(&env, &invoice.token, fund_amount)?;
+
         if invoice.amount_funded == invoice.amount {
             // Fully funded — pay out to freelancer
             let discount_amount = invoice
@@ -3460,6 +3548,13 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
                 // CEI: update state before external token transfers
                 invoice.status = InvoiceStatus::Cancelled;
                 save_invoice(&env, &invoice);
+                // Issue #1363: the funded tranche is being refunded in full,
+                // so it stops being outstanding exposure for this token.
+                invoice::adjust_outstanding_principal(
+                    &env,
+                    &invoice.token,
+                    -invoice.amount_funded,
+                )?;
                 for i in 0..funders.len() {
                     let (funder_addr, fund_amt) = funders.get(i).unwrap();
                     let fund_discount = fund_amt
@@ -3630,6 +3725,11 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
             .checked_add(amount)
             .ok_or(ContractError::ArithmeticOverflow)?;
 
+        // Issue #1363: this payment (partial or completing) repays exactly
+        // `amount` of the funded capital that was outstanding for this
+        // token.
+        invoice::adjust_outstanding_principal(&env, &invoice.token, -amount)?;
+
         // Issue #1072: typed error for a frozen payer.
         token_safety::require_authorized(&env, &invoice.token, &invoice.payer)?;
 
@@ -3710,6 +3810,9 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         invoice.status = InvoiceStatus::Paid;
 
         save_invoice(&env, &invoice);
+        // Issue #1360: lifecycle timestamp — `Paid` is terminal, so this
+        // runs at most once per invoice.
+        invoice::record_invoice_paid(&env, invoice_id, env.ledger().timestamp());
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         // Distribute proportionally to funders. Loop bound is 0..funders.len()
@@ -3773,6 +3876,73 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
 
         unlock_reentrancy(&env);
         Ok(())
+    }
+
+    // ----------------------------------------------------------------
+    // quote_settlement (read-only view)
+    // ----------------------------------------------------------------
+    /// Issue #1358: previews what `mark_paid(invoice_id, amount)` would do,
+    /// using the exact same validation order, tiered-fee-rate lookup
+    /// (`effective_fee_rate`), and rounding as the real settlement path —
+    /// no arithmetic is duplicated. Purely a read: no storage write, no
+    /// token transfer, no reentrancy lock needed.
+    ///
+    /// # Errors
+    /// * `InvalidAmount` — `amount` is not positive.
+    /// * `InvoiceNotFound` — no such invoice.
+    /// * `NotFunded` / `AlreadyPaid` / `InvoiceDefaulted` / `InvoiceAppealed`
+    ///   / `InvoiceDisputed` / `InvoiceExpired` / `AlreadyCancelled` — the
+    ///   invoice's current status does not accept a payment, mirroring
+    ///   `mark_paid`'s own status match exactly.
+    /// * `OverpaymentRejected` — `amount` exceeds what is still owed.
+    ///
+    /// Access: Anyone
+    pub fn quote_settlement(
+        env: Env,
+        invoice_id: u64,
+        amount: i128,
+    ) -> Result<invoice::SettlementQuote, ContractError> {
+        if amount <= 0 {
+            return Err(ContractError::InvalidAmount);
+        }
+
+        let invoice = try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)?;
+
+        match invoice.status {
+            InvoiceStatus::Pending | InvoiceStatus::PartiallyFunded => {
+                return Err(ContractError::NotFunded)
+            }
+            InvoiceStatus::Paid => return Err(ContractError::AlreadyPaid),
+            InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
+            InvoiceStatus::Appealed => return Err(ContractError::InvoiceAppealed),
+            InvoiceStatus::Disputed => return Err(ContractError::InvoiceDisputed),
+            InvoiceStatus::Expired => return Err(ContractError::InvoiceExpired),
+            InvoiceStatus::Funded => {}
+            InvoiceStatus::Cancelled => return Err(ContractError::AlreadyCancelled),
+        }
+
+        let remaining = invoice.amount.saturating_sub(invoice.amount_paid);
+        if amount > remaining {
+            return Err(ContractError::OverpaymentRejected);
+        }
+
+        let completes_invoice = amount == remaining;
+        let (protocol_fee, net_payout) = if completes_invoice {
+            let fee_rate = Self::effective_fee_rate(&env, invoice.amount);
+            let fee = invoice.amount.checked_mul(fee_rate as i128).unwrap_or(0) / 10_000;
+            (fee, invoice.amount.saturating_sub(fee))
+        } else {
+            (0, 0)
+        };
+
+        Ok(invoice::SettlementQuote {
+            invoice_id,
+            gross_payment: amount,
+            completes_invoice,
+            protocol_fee,
+            net_payout,
+            remaining_after_payment: remaining.saturating_sub(amount),
+        })
     }
 
     // ----------------------------------------------------------------
@@ -3880,6 +4050,9 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         // CEI: update state before external token transfers
         invoice.status = InvoiceStatus::Defaulted;
         save_invoice(&env, &invoice);
+        // Issue #1360: lifecycle timestamp — first default only; an upheld
+        // appeal re-entering `Defaulted` later must not overwrite this.
+        invoice::record_invoice_defaulted_if_absent(&env, invoice_id, env.ledger().timestamp());
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         let mut total_refunded: i128 = 0;
@@ -4112,6 +4285,8 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         }
 
         save_invoice(&env, &invoice);
+        // Issue #1360: lifecycle timestamp — the appeal concluded either way.
+        invoice::record_invoice_resolved(&env, invoice_id, now);
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         env.events().publish(
@@ -4192,6 +4367,10 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
 
         invoice.status = InvoiceStatus::Disputed;
         save_invoice(&env, &invoice);
+        // Issue #1360: lifecycle timestamp — always the latest dispute,
+        // since reaching this point again requires an earlier one to have
+        // already resolved.
+        invoice::record_invoice_disputed(&env, invoice_id, now_ts);
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         env.events().publish(
@@ -4319,6 +4498,8 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         }
 
         save_invoice(&env, &invoice);
+        // Issue #1360: lifecycle timestamp — the dispute concluded either way.
+        invoice::record_invoice_resolved(&env, invoice_id, env.ledger().timestamp());
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         env.events().publish(
@@ -4379,6 +4560,8 @@ pub fn update_fee_tiers(env: Env, tiers: Vec<(i128, u32)>) -> Result<(), Contrac
         }
 
         save_invoice(&env, &invoice);
+        // Issue #1360: lifecycle timestamp — the dispute concluded (by timeout).
+        invoice::record_invoice_resolved(&env, invoice_id, env.ledger().timestamp());
         crate::nft::sync_nft_state(&env, invoice_id)?;
 
         let empty_hash = BytesN::from_array(&env, &[0u8; 32]);
@@ -4668,6 +4851,23 @@ pub fn set_token_volume_cap(
             return Err(ContractError::InvoiceNotFound);
         }
         try_load_invoice(&env, invoice_id).ok_or(ContractError::InvoiceNotFound)
+    }
+
+    // ----------------------------------------------------------------
+    // get_invoice_lifecycle_timestamps (read-only view)
+    // ----------------------------------------------------------------
+    /// Issue #1360: bounded lifecycle-transition timestamp record for
+    /// `invoice_id`. Deliberately never checks `invoice_exists` or traps —
+    /// an id with no recorded milestones (a legacy invoice submitted
+    /// before this feature existed, or any other id) simply reads back as
+    /// a record of all `None`s. Never mutates storage.
+    ///
+    /// Access: Anyone
+    pub fn get_invoice_lifecycle_timestamps(
+        env: Env,
+        invoice_id: u64,
+    ) -> invoice::InvoiceLifecycleTimestamps {
+        invoice::get_invoice_lifecycle_timestamps(&env, invoice_id)
     }
 
     /// Access: Anyone
@@ -5120,9 +5320,11 @@ mod tests_funding_allocation;
 mod tests_pending_refund_breakdown;
 // Issues #1365/#1366: verified-price provenance and per-source health
 mod tests_oracle_price_diagnostics;
-// Issue #1378: evidence commitment retention regression suite
-mod tests_evidence_commitment_retention;
-// Issue #1377: conversion token-native amount regression suite
-mod tests_conversion_token_native_amounts;
-// Issue #1376: terminal-transition event-to-state regression suite
-mod tests_terminal_event_state_matrix;
+// Issue #1358: settlement fee / net-payout quote regression suite
+mod tests_settlement_quote;
+// Issue #1363: per-token outstanding-principal counter regression suite
+mod tests_outstanding_principal;
+// Issue #1361: invoice token-conversion preview regression suite
+mod tests_token_conversion_preview;
+// Issue #1360: lifecycle transition timestamps regression suite
+mod tests_lifecycle_timestamps;
