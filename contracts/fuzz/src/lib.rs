@@ -1,5 +1,8 @@
 #![no_std]
 
+#[cfg(test)]
+mod pagination_fuzz;
+
 pub mod lifecycle_arithmetic {
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     pub enum ArithmeticError {

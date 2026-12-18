@@ -76,6 +76,18 @@ pub enum DataKey {
     /// be raised over time as confidence in the deployment grows. `0` =
     /// uncapped (default).
     TokenVolumeCap(Address),
+    /// Issue #1363: current outstanding principal for a token — funded
+    /// capital extended to invoices in that token that has not yet been
+    /// repaid or refunded. Distinct from `TokenVolume`, which is a
+    /// cumulative, never-decreasing counter; this one rises and falls with
+    /// live exposure.
+    OutstandingPrincipal(Address),
+    /// Issue #1360: bounded lifecycle-transition timestamp record, keyed by
+    /// invoice id. Absent entirely for any invoice with no recorded
+    /// milestone yet, including every invoice submitted before this
+    /// feature existed — `get_invoice_lifecycle_timestamps` treats absence
+    /// as an explicit all-`None` record rather than migrating anything.
+    InvoiceLifecycleTimestamps(u64),
     /// Referral counts keyed by fixed-size code
     ReferralCount(BytesN<32>),
     Dispute(u64),
@@ -484,6 +496,105 @@ pub fn get_initialization_state(env: &Env) -> InitializationState {
         config_set,
         token_list_len,
         consistent: initialization_is_consistent(env),
+    }
+}
+
+/// Whether the v3 `TokenDecimals` backfill (migrate(), Issue #1070) has run
+/// for the three bootstrap tokens. `Unrecognized` covers both "contract not
+/// initialized yet" and "some but not all bootstrap tokens backfilled" —
+/// neither is a state a caller should treat as a completed migration.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LegacyFieldStatus {
+    Present,
+    Absent,
+    Unrecognized,
+}
+
+/// Where the deployed schema version stands relative to
+/// [`crate::constants::CURRENT_STORAGE_VERSION`] for the running WASM.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchemaVersionStatus {
+    /// `current_version == CURRENT_STORAGE_VERSION`.
+    Current,
+    /// `current_version < CURRENT_STORAGE_VERSION`; `migrate()` can advance it.
+    MigrationAvailable,
+    /// `current_version > CURRENT_STORAGE_VERSION`: this WASM is older than
+    /// the deployed schema (e.g. after a rollback). `migrate()` is a no-op;
+    /// do not treat the instance as current.
+    Unsupported,
+}
+
+/// Issue #1371: typed, read-only migration-status view for deployment
+/// tooling, so a preflight check never has to call `migrate()` or inspect
+/// storage keys directly to decide whether a migration is needed.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationStatus {
+    /// Mirrors [`InitializationState::initialized`] — an uninitialized
+    /// contract has no meaningful schema version or legacy-field state yet.
+    pub initialized: bool,
+    pub current_version: u32,
+    /// `Some(v)` when a migration to `v` is available; `None` when current
+    /// or unsupported (see `version_status`).
+    pub next_version: Option<u32>,
+    pub version_status: SchemaVersionStatus,
+    pub legacy_token_decimals: LegacyFieldStatus,
+}
+
+/// Build the current [`MigrationStatus`] snapshot. Read-only and bounded:
+/// it checks exactly the three bootstrap tokens named by `Config`, never an
+/// invoice count or any other unbounded collection.
+pub fn get_migration_status(env: &Env) -> MigrationStatus {
+    let initialized = is_initialized(env);
+    let current_version: u32 = env
+        .storage()
+        .instance()
+        .get(&DataKey::StorageVersion)
+        .unwrap_or(1);
+    let target = crate::constants::CURRENT_STORAGE_VERSION;
+    let (next_version, version_status) = if current_version < target {
+        (Some(target), SchemaVersionStatus::MigrationAvailable)
+    } else if current_version > target {
+        (None, SchemaVersionStatus::Unsupported)
+    } else {
+        (None, SchemaVersionStatus::Current)
+    };
+
+    let legacy_token_decimals = if !initialized {
+        LegacyFieldStatus::Unrecognized
+    } else {
+        match get_config(env) {
+            None => LegacyFieldStatus::Unrecognized,
+            Some(config) => {
+                let persistent = env.storage().persistent();
+                let tokens = [
+                    config.usdc_sac_address,
+                    config.eurc_sac_address,
+                    config.xlm_sac_address,
+                ];
+                let present_count = tokens
+                    .iter()
+                    .filter(|t| persistent.has(&DataKey::TokenDecimals((*t).clone())))
+                    .count();
+                if present_count == tokens.len() {
+                    LegacyFieldStatus::Present
+                } else if present_count == 0 {
+                    LegacyFieldStatus::Absent
+                } else {
+                    LegacyFieldStatus::Unrecognized
+                }
+            }
+        }
+    };
+
+    MigrationStatus {
+        initialized,
+        current_version,
+        next_version,
+        version_status,
+        legacy_token_decimals,
     }
 }
 

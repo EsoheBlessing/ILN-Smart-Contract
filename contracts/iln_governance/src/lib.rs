@@ -243,8 +243,14 @@ pub enum ProposalAction {
     /// Issue #545: Update reputation decay parameters on the ILN contract.
     /// Tuple: (rate_bps, period_ledgers)
     UpdateDecayParams(u32, u64),
-    /// Issue #544: Update distribution reward parameters.
-    /// Tuple: (half_token, hundred_usdc_stroops, lp_multiplier)
+    /// Issue #544 / #1387: Update distribution reward parameters in one
+    /// atomic action.
+    ///
+    /// The payload is decoded into the three existing per-recipient
+    /// distribution setters (`set_lp_reward_rate`, `set_freelancer_reward_rate`,
+    /// `set_payer_reward_rate`). Tuple order matches those setters and the
+    /// dedicated per-recipient actions below:
+    /// `(lp_reward_rate, freelancer_reward_rate, payer_reward_rate)`.
     UpdateDistributionRewardParams(i128, i128, i128),
     /// Issue #533: Update fee tier configuration on the ILN contract.
     UpdateFeeTiers(Vec<FeeTierConfig>),
@@ -414,6 +420,24 @@ pub struct VotesDelegated {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VotesUndelegated {
     pub delegator: Address,
+}
+
+/// Issue #980: emitted when a passed proposal is scheduled into the timelock.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimelockScheduled {
+    pub proposal_id: u64,
+    pub eta_ledger: u32,
+    pub execution_delay: u32,
+}
+
+/// Issue #980: emitted when a timelocked proposal is executed.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimelockExecuted {
+    pub proposal_id: u64,
+    pub eta_ledger: u32,
+    pub execution_ledger: u32,
 }
 
 #[contracttype]
@@ -705,6 +729,15 @@ pub enum StorageKey {
     /// Issue #704: reputation_bonus contract address for
     /// UpdateReputationBonusParams execution.
     ReputationBonusContract,
+    /// Issue #1386: insurance-pool contract address for the
+    /// UpdateInsuranceCoverageCap / UpdateInsurancePremiumRate actions.
+    ///
+    /// Persisted separately from `IlnContract` so these policy proposals
+    /// target the pool's governance-gated setters rather than the ILN core
+    /// address. Absent on governance instances deployed before this key was
+    /// introduced; such instances migrate via the ILN-gated
+    /// `set_insurance_pool` entrypoint.
+    InsurancePoolContract,
     /// Issue #642: veto multisig signer set (replaces single-admin veto).
     VetoSigners,
     /// Issue #642: number of `VetoSigners` approvals required before a veto
@@ -808,6 +841,17 @@ impl GovContract {
         env.storage()
             .instance()
             .get(&StorageKey::ReputationBonusContract)
+            .ok_or(GovernanceError::NotInitialized)
+    }
+
+    /// #1386: helper for the configured insurance-pool contract address.
+    /// Returns `NotInitialized` when it has not been configured yet, so the
+    /// two insurance policy actions fail closed instead of silently calling
+    /// the ILN core address.
+    fn insurance_pool_contract(env: &Env) -> Result<Address, GovernanceError> {
+        env.storage()
+            .instance()
+            .get(&StorageKey::InsurancePoolContract)
             .ok_or(GovernanceError::NotInitialized)
     }
 
@@ -1023,6 +1067,44 @@ pub fn set_gov_token_total_supply(env: Env, total_supply: i128) -> Result<(), Go
             },
         );
         Ok(())
+    }
+
+    /// #1386: configure (or migrate) the insurance-pool contract address
+    /// targeted by the `UpdateInsuranceCoverageCap` /
+    /// `UpdateInsurancePremiumRate` proposal actions.
+    ///
+    /// Gated by the ILN contract's authorization — the same trust anchor used
+    /// by `set_min_quorum_bps` / `set_gov_token_total_supply`. This doubles as
+    /// the upgrade/migration path for governance instances deployed before
+    /// `StorageKey::InsurancePoolContract` existed (a deployed instance cannot
+    /// be re-`initialize`d).
+    ///
+    /// Access: ILN contract only
+    pub fn set_insurance_pool(env: Env, pool: Address) -> Result<(), GovernanceError> {
+        let iln_contract = Self::get_iln_contract(&env)?;
+        iln_contract.require_auth();
+
+        let old_value: Option<Address> = env
+            .storage()
+            .instance()
+            .get(&StorageKey::InsurancePoolContract);
+        env.storage()
+            .instance()
+            .set(&StorageKey::InsurancePoolContract, &pool);
+
+        env.events().publish(
+            (Symbol::new(&env, "insurance_pool_updated"),),
+            (old_value, pool),
+        );
+        Ok(())
+    }
+
+    /// #1386: return the configured insurance-pool contract address, if any.
+    /// Access: Anyone
+    pub fn get_insurance_pool_contract(env: Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get(&StorageKey::InsurancePoolContract)
     }
 
 /// Updates the minimum quorum configuration.
@@ -2413,18 +2495,37 @@ pub fn set_execution_delay(
                     Self::invoke_and_check(&env, &iln_contract, "update_decay_params", args)
                 }
                 ProposalAction::UpdateDistributionRewardParams(
-                    half_token,
-                    hundred_usdc_stroops,
-                    lp_multiplier,
+                    lp_reward_rate,
+                    freelancer_reward_rate,
+                    payer_reward_rate,
                 ) => {
+                    // #1387: decode the combined payload into the three
+                    // existing per-recipient distribution setters. Each call
+                    // uses the strict (non-`try`) invoke so that if any setter
+                    // rejects the value, this invocation traps and the whole
+                    // transaction rolls back — all three rates are applied
+                    // together with no partial update, and the proposal stays
+                    // `Passed` for a later retry.
                     let dist_contract = Self::get_distribution_contract(&env)?;
-                    let args: Vec<soroban_sdk::Val> = vec![
+                    Self::invoke_strict(
                         &env,
-                        half_token.into_val(&env),
-                        hundred_usdc_stroops.into_val(&env),
-                        lp_multiplier.into_val(&env),
-                    ];
-                    Self::invoke_and_check(&env, &dist_contract, "update_reward_params", args)
+                        &dist_contract,
+                        "set_lp_reward_rate",
+                        vec![&env, lp_reward_rate.into_val(&env)],
+                    );
+                    Self::invoke_strict(
+                        &env,
+                        &dist_contract,
+                        "set_freelancer_reward_rate",
+                        vec![&env, freelancer_reward_rate.into_val(&env)],
+                    );
+                    Self::invoke_strict(
+                        &env,
+                        &dist_contract,
+                        "set_payer_reward_rate",
+                        vec![&env, payer_reward_rate.into_val(&env)],
+                    );
+                    true
                 }
                 ProposalAction::UpdateFeeTiers(tiers) => {
                     let args: Vec<soroban_sdk::Val> = vec![&env, tiers.into_val(&env)];
@@ -2450,7 +2551,9 @@ pub fn set_execution_delay(
                     Self::invoke_and_check(&env, &dist_contract, "set_payer_reward_rate", args)
                 }
                 ProposalAction::UpdateInsuranceCoverageCap(cap) => {
-                    let insurance_contract = Self::get_iln_contract(&env)?;
+                    // #1386: route to the configured insurance pool, never the
+                    // ILN core address.
+                    let insurance_contract = Self::insurance_pool_contract(&env)?;
                     let args: Vec<soroban_sdk::Val> = vec![&env, cap.into_val(&env)];
                     Self::invoke_and_check(
                         &env,
@@ -2460,7 +2563,9 @@ pub fn set_execution_delay(
                     )
                 }
                 ProposalAction::UpdateInsurancePremiumRate(rate) => {
-                    let insurance_contract = Self::get_iln_contract(&env)?;
+                    // #1386: route to the configured insurance pool, never the
+                    // ILN core address.
+                    let insurance_contract = Self::insurance_pool_contract(&env)?;
                     let args: Vec<soroban_sdk::Val> = vec![&env, rate.into_val(&env)];
                     Self::invoke_and_check(
                         &env,
@@ -2555,6 +2660,16 @@ pub fn set_execution_delay(
             // Issue #814: executed — ensure refund (no-op if already
             // refunded at Passed time; covers zero-deposit proposals).
             Self::refund_proposal_deposit(&env, proposal_id, &proposal.proposer)?;
+
+            // Issue #980: emit auditable timelock execution event.
+            env.events().publish(
+                (Symbol::new(&env, "timelock_executed"), proposal_id),
+                TimelockExecuted {
+                    proposal_id,
+                    eta_ledger: proposal.eta_ledger,
+                    execution_ledger: current_ledger,
+                },
+            );
 
             env.events().publish(
                 (Symbol::new(&env, "proposal_executed"), proposal_id),
@@ -3217,6 +3332,23 @@ pub fn has_voted(env: Env, voter: Address, proposal_id: u64) -> bool {
         matches!(result, Ok(Ok(())))
     }
 
+    /// #1387: invoke a cross-contract call that must succeed.
+    ///
+    /// Unlike `invoke_and_check`, a rejecting callee here traps the whole
+    /// invocation, so `execute_proposal` rolls back entirely instead of
+    /// committing partial state. Used by the combined distribution
+    /// reward-parameter action, where the three per-recipient rate updates
+    /// must apply all-or-nothing (the proposal stays `Passed` and can be
+    /// retried).
+    fn invoke_strict(
+        env: &Env,
+        contract: &Address,
+        func_name: &str,
+        args: Vec<soroban_sdk::Val>,
+    ) {
+        env.invoke_contract::<()>(contract, &Symbol::new(env, func_name), args);
+    }
+
     /// Issue #1007: persist the `Active -> Rejected` transition, settle the
     /// deposit and emit `proposal_rejected`. Runs inside a call that returns
     /// `Ok`, so the state change and the event are both committed.
@@ -3480,3 +3612,6 @@ mod tests_benchmarks;
 mod tests_differential;
 #[cfg(test)]
 mod tests_proof_obligations;
+// Issue #1375: fuzz governance list filters with extreme proposal identifiers
+#[cfg(test)]
+mod tests_list_proposals_fuzz;
